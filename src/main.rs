@@ -244,7 +244,7 @@ impl RAGSystem {
 
 // ==================== ESTRUCTURA PRINCIPAL ====================
 
-struct DeepSeekCLI {
+struct ModelCLI {
     client: Client,
     model: String,
     messages: Vec<Message>,
@@ -253,10 +253,10 @@ struct DeepSeekCLI {
     rag: RAGSystem,  // Sistema RAG integrado
 }
 
-impl DeepSeekCLI {
+impl ModelCLI {
     fn new(model: String) -> Self {
         // Crear directorio de logs si no existe
-        let log_dir = PathBuf::from("deepseek_logs");
+        let log_dir = PathBuf::from("chat_logs");
         if !log_dir.exists() {
             fs::create_dir_all(&log_dir).expect("No se pudo crear el directorio de logs");
         }
@@ -273,7 +273,7 @@ impl DeepSeekCLI {
             .open(&log_file)
             .expect("No se pudo crear el archivo de log");
 
-        writeln!(file, "=== DeepSeek Conversación ===").expect("Error escribiendo encabezado");
+        writeln!(file, "=== Conversación ===").expect("Error escribiendo encabezado");
         writeln!(file, "Modelo: {}", model).expect("Error escribiendo modelo");
         writeln!(file, "Fecha: {}", Local::now().format("%Y-%m-%d %H:%M:%S")).expect("Error escribiendo fecha");
         writeln!(file, "================================\n").expect("Error escribiendo separador");
@@ -281,8 +281,8 @@ impl DeepSeekCLI {
         println!("{} {}", "📝 Historial guardado en:".bright_yellow(), log_file.display().to_string().bright_cyan());
 
         // Inicializar sistema RAG
-        let rag = RAGSystem::new("./documentos");
-        println!("{} {}", "📁 Directorio de documentos:".bright_yellow(), "./documentos".bright_cyan());
+        let rag = RAGSystem::new("./doc_input");
+        println!("{} {}", "📁 Directorio de documentos:".bright_yellow(), "./doc_input".bright_cyan());
 
         Self {
             client: Client::new(),
@@ -346,7 +346,7 @@ impl DeepSeekCLI {
             stream: true,
         };
 
-        println!("{}", "\n🤖 DeepSeek está pensando...".bright_green());
+        println!("{}", "\n🤖 Está pensando...".bright_green());
 
         // Enviar solicitud con streaming
         let response = self.client
@@ -358,7 +358,7 @@ impl DeepSeekCLI {
         let mut stream = response.bytes_stream();
         let mut assistant_response = String::new();
 
-        print!("{} ", "DeepSeek:".bright_blue());
+        print!("{} ", "Modelo:".bright_blue());
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
@@ -380,8 +380,8 @@ impl DeepSeekCLI {
 
         println!(); // Línea nueva después del streaming
 
-        // Guardar respuesta de DeepSeek en archivo
-        self.append_to_log("DeepSeek", &assistant_response)?;
+        // Guardar respuesta en archivo
+        self.append_to_log("Modelo", &assistant_response)?;
 
         // Guardar respuesta en el historial
         self.messages.push(Message {
@@ -401,7 +401,7 @@ impl DeepSeekCLI {
         println!("{}  - Cargar/recargar documentos", "/load".bright_cyan());
         println!("{}  - Buscar en documentos (modo debug)", "/search <término>".bright_cyan());
         println!("{}  - Mostrar esta ayuda", "/help".bright_cyan());
-        println!("{}  - Cualquier otro texto se enviará a DeepSeek", "/otro".bright_white());
+        println!("{}  - Cualquier otro texto se enviará al modelo", "/otro".bright_white());
         println!();
     }
 
@@ -452,8 +452,7 @@ impl DeepSeekCLI {
 async fn main() -> Result<()> {
     println!("{}", r#"
     ╔═══════════════════════════════════════════╗
-    ║     DeepSeek Local CLI con RAG            ║
-    ║     Modelo: deepseek-r1:7b                ║
+    ║     Local CLI con RAG                     ║
     ║     Conexión: Ollama local                ║
     ║     📝 Guardado automático en archivo     ║
     ║     📚 RAG con documentos (sin GPU)       ║
@@ -472,10 +471,11 @@ async fn main() -> Result<()> {
     }
 
     // Inicializar CLI
-    let mut cli = DeepSeekCLI::new("deepseek-r1:7b".to_string());
-    
+    //let mut cli = ModelCLI::new("deepseek-r1:7b".to_string());
+    let mut cli = ModelCLI::new("llama3.2:3b".to_string()); // Alternativa
+
     println!("\n{}", "Bienvenido! Escribe /help para ver los comandos disponibles.".bright_white());
-    println!("{}", "📁 Coloca tus PDFs y TXT en la carpeta './documentos'".bright_cyan());
+    println!("{}", "📁 Coloca tus PDFs y TXT en la carpeta './doc_input'".bright_cyan());
     
     // Bucle principal
     loop {
@@ -496,7 +496,7 @@ async fn main() -> Result<()> {
                 continue;
             }
             "/help" => {
-                DeepSeekCLI::show_help();
+                ModelCLI::show_help();
                 continue;
             }
             "/stats" => {
