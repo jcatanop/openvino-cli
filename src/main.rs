@@ -346,7 +346,7 @@ impl ModelCLI {
             stream: true,
         };
 
-        println!("{}", "\n🤖 Está pensando...".bright_green());
+        println!("{}", format!("\n🤖 {} está pensando...", self.model).bright_green());
 
         // Enviar solicitud con streaming
         let response = self.client
@@ -358,7 +358,7 @@ impl ModelCLI {
         let mut stream = response.bytes_stream();
         let mut assistant_response = String::new();
 
-        print!("{} ", "Modelo:".bright_blue());
+        print!("{} ", format!("{}:", self.model).bright_blue());
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
@@ -381,7 +381,7 @@ impl ModelCLI {
         println!(); // Línea nueva después del streaming
 
         // Guardar respuesta en archivo
-        self.append_to_log("Modelo", &assistant_response)?;
+        self.append_to_log(&self.model, &assistant_response)?;
 
         // Guardar respuesta en el historial
         self.messages.push(Message {
@@ -392,7 +392,7 @@ impl ModelCLI {
         Ok(())
     }
 
-    fn show_help() {
+    fn show_help(&self) {
         println!("\n{}", "=== Comandos disponibles ===".bright_yellow());
         println!("{}  - Salir del programa", "/exit".bright_cyan());
         println!("{}  - Limpiar la pantalla", "/clear".bright_cyan());
@@ -400,14 +400,15 @@ impl ModelCLI {
         println!("{}  - Mostrar ubicación del archivo de log", "/log".bright_cyan());
         println!("{}  - Cargar/recargar documentos", "/load".bright_cyan());
         println!("{}  - Buscar en documentos (modo debug)", "/search <término>".bright_cyan());
+        println!("{}  - Cambiar de modelo", "/switch".bright_cyan());
         println!("{}  - Mostrar esta ayuda", "/help".bright_cyan());
-        println!("{}  - Cualquier otro texto se enviará al modelo", "/otro".bright_white());
+        println!("{}  - Cualquier otro texto se enviará al modelo", "texto".bright_white());
         println!();
     }
 
     fn show_stats(&self) {
         println!("\n{}", "=== Estadísticas de la sesión ===".bright_yellow());
-        println!("Modelo: {}", self.model.bright_cyan());
+        println!("Modelo actual: {}", self.model.bright_cyan());
         println!("Mensajes en el historial: {}", self.messages.len().to_string().bright_cyan());
         println!("API local: {}", self.api_url.bright_cyan());
         println!("Archivo de log: {}", self.log_file.display().to_string().bright_cyan());
@@ -444,12 +445,41 @@ impl ModelCLI {
             println!();
         }
     }
+
+    // Cambiar de modelo durante la sesión
+    async fn switch_model(&mut self, new_model: String) -> Result<()> {
+        println!("{}", format!("🔄 Cambiando de {} a {}...", self.model, new_model).bright_yellow());
+        
+        // Verificar que el modelo existe en Ollama
+        let check_url = format!("http://localhost:11434/api/show");
+        let check_response = self.client
+            .post(&check_url)
+            .json(&serde_json::json!({ "name": new_model }))
+            .send()
+            .await;
+            
+        match check_response {
+            Ok(response) if response.status().is_success() => {
+                self.model = new_model.clone();
+                println!("{}", format!("✅ Modelo cambiado a: {}", self.model).bright_green());
+                
+                // Registrar el cambio en el log
+                self.append_to_log("Sistema", &format!("Modelo cambiado a: {}", new_model))?;
+                
+                Ok(())
+            }
+            _ => {
+                println!("{}", format!("⚠️ No se pudo verificar el modelo '{}'. Asegúrate de que esté descargado con 'ollama pull {}'", new_model, new_model).bright_yellow());
+                println!("{}", "Continuando con el modelo actual.".bright_yellow());
+                Err(anyhow::anyhow!("Modelo no disponible"))
+            }
+        }
+    }
 }
 
-// ==================== FUNCIÓN PRINCIPAL ====================
+// ==================== FUNCIONES DE SELECCIÓN DE MODELO ====================
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn show_welcome_banner() {
     println!("{}", r#"
     ╔═══════════════════════════════════════════╗
     ║     Local CLI con RAG                     ║
@@ -458,6 +488,102 @@ async fn main() -> Result<()> {
     ║     📚 RAG con documentos (sin GPU)       ║
     ╚═══════════════════════════════════════════╝
     "#.bright_green());
+}
+
+fn show_model_selection_menu() {
+    println!("\n{}", "=== SELECCIÓN DE MODELO ===".bright_yellow());
+    println!("{}", "1. Llama 3.2 3B (Recomendado - Equilibrio calidad/velocidad)".bright_cyan());
+    println!("{}", "2. DeepSeek R1 7B (Más potente pero más lento)".bright_cyan());
+    println!("{}", "3. Phi-3.5 Mini (Bueno para contexto largo)".bright_cyan());
+    println!("{}", "4. Gemma 2 2B (Más rápido, menos calidad)".bright_cyan());
+    println!("{}", "5. Ingresar modelo personalizado".bright_cyan());
+    println!("{}", "6. Salir".bright_red());
+    println!();
+}
+
+async fn get_available_models() -> Vec<String> {
+    let client = Client::new();
+    match client.get("http://localhost:11434/api/tags").send().await {
+        Ok(response) => {
+            if let Ok(json) = response.json::<serde_json::Value>().await {
+                if let Some(models) = json.get("models").and_then(|m| m.as_array()) {
+                    return models.iter()
+                        .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+                        .map(|s| s.to_string())
+                        .collect();
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    Vec::new()
+}
+
+async fn select_model() -> Result<String> {
+    let available_models = get_available_models().await;
+    
+    if !available_models.is_empty() {
+        println!("{}", format!("📦 Modelos disponibles en Ollama: {}", available_models.join(", ")).bright_green());
+    }
+    
+    loop {
+        show_model_selection_menu();
+        
+        print!("{}", "Selecciona una opción (1-6): ".bright_green());
+        io::stdout().flush()?;
+        
+        let mut choice = String::new();
+        io::stdin().read_line(&mut choice)?;
+        let choice = choice.trim();
+        
+        match choice {
+            "1" => {
+                let model = "llama3.2:3b".to_string();
+                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
+                return Ok(model);
+            }
+            "2" => {
+                let model = "deepseek-r1:7b".to_string();
+                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
+                return Ok(model);
+            }
+            "3" => {
+                let model = "phi3.5".to_string();  // Sin :mini
+                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
+                return Ok(model);
+            }
+            "4" => {
+                let model = "gemma2:2b".to_string();
+                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
+                return Ok(model);
+            }
+            "5" => {
+                print!("{}", "Ingresa el nombre del modelo (ej: llama3.2:3b): ".bright_cyan());
+                io::stdout().flush()?;
+                let mut custom_model = String::new();
+                io::stdin().read_line(&mut custom_model)?;
+                let custom_model = custom_model.trim().to_string();
+                if !custom_model.is_empty() {
+                    println!("{}", format!("✅ Seleccionado: {}", custom_model).bright_green());
+                    return Ok(custom_model);
+                }
+            }
+            "6" => {
+                println!("{}", "¡Hasta luego!".bright_yellow());
+                std::process::exit(0);
+            }
+            _ => {
+                println!("{}", "❌ Opción no válida. Intenta de nuevo.".bright_red());
+            }
+        }
+    }
+}
+
+// ==================== FUNCIÓN PRINCIPAL ====================
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    show_welcome_banner();
 
     // Verificar que Ollama está corriendo
     let client = Client::new();
@@ -470,12 +596,16 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Inicializar CLI
-    //let mut cli = ModelCLI::new("deepseek-r1:7b".to_string());
-    let mut cli = ModelCLI::new("llama3.2:3b".to_string()); // Alternativa
-
-    println!("\n{}", "Bienvenido! Escribe /help para ver los comandos disponibles.".bright_white());
+    // Seleccionar modelo
+    let selected_model = select_model().await?;
+    
+    // Inicializar CLI con el modelo seleccionado
+    let mut cli = ModelCLI::new(selected_model.clone());
+    
+    println!("\n{}", format!("🚀 Usando modelo: {}", selected_model).bright_white());
+    println!("{}", "Bienvenido! Escribe /help para ver los comandos disponibles.".bright_white());
     println!("{}", "📁 Coloca tus PDFs y TXT en la carpeta './doc_input'".bright_cyan());
+    println!("{}", "💡 Puedes cambiar de modelo en cualquier momento con /switch".bright_magenta());
     
     // Bucle principal
     loop {
@@ -496,7 +626,7 @@ async fn main() -> Result<()> {
                 continue;
             }
             "/help" => {
-                ModelCLI::show_help();
+                cli.show_help();
                 continue;
             }
             "/stats" => {
@@ -510,6 +640,18 @@ async fn main() -> Result<()> {
             "/load" => {
                 if let Err(e) = cli.rag.load_documents() {
                     println!("{}: {}", "Error".bright_red(), e);
+                }
+                continue;
+            }
+            "/switch" => {
+                println!("{}", "🔄 Cambiando de modelo...".bright_yellow());
+                match select_model().await {
+                    Ok(new_model) => {
+                        if let Err(e) = cli.switch_model(new_model).await {
+                            println!("{}: {}", "Error".bright_red(), e);
+                        }
+                    }
+                    Err(e) => println!("{}: {}", "Error".bright_red(), e),
                 }
                 continue;
             }
