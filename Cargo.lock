@@ -40,6 +40,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-local-cli"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "colored",
+ "futures-util",
+ "pdf-extract",
+ "regex",
+ "reqwest",
+ "scraper",
+ "serde",
+ "serde_json",
+ "tokio",
+ "urlencoding",
+ "walkdir",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -210,25 +229,6 @@ checksum = "13b588ba4ac1a99f7f2964d24b3d896ddc6bf847ee3855dbd4366f058cfcd331"
 dependencies = [
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "deepseek-local-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "colored",
- "futures-util",
- "pdf-extract",
- "regex",
- "reqwest",
- "scraper",
- "serde",
- "serde_json",
- "tokio",
- "urlencoding",
- "walkdir",
 ]
 
 [[package]]

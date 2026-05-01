@@ -1,0 +1,460 @@
+use anyhow::Result;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use colored::*;
+use futures_util::StreamExt;
+use chrono::Local;
+
+use crate::ollama::{OllamaClient, ChatRequest, Message};
+use crate::rag::RAGSystem;
+use crate::web_scraper::WebScraper;
+use crate::persistence::ConversationManager;
+
+pub struct ModelCLI {
+    pub client: OllamaClient,
+    pub model: String,
+    pub messages: Vec<Message>,
+    pub log_file: PathBuf,
+    pub rag: RAGSystem,
+    pub web_scraper: WebScraper,
+    conversation_manager: ConversationManager,
+}
+
+impl ModelCLI {
+    pub fn new(model: String) -> Self {
+        let log_dir = PathBuf::from("chat_logs");
+        if !log_dir.exists() {
+            std::fs::create_dir_all(&log_dir).expect("No se pudo crear el directorio de logs");
+        }
+
+        let timestamp = Local::now().format("%Y%m%d_%H%M%S");
+        let log_file = log_dir.join(format!("conversacion_{}.txt", timestamp));
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_file)
+            .expect("No se pudo crear el archivo de log");
+
+        writeln!(file, "=== Conversación ===").expect("Error escribiendo encabezado");
+        writeln!(file, "Modelo: {}", model).expect("Error escribiendo modelo");
+        writeln!(file, "Fecha: {}", Local::now().format("%Y-%m-%d %H:%M:%S")).expect("Error escribiendo fecha");
+        writeln!(file, "================================\n").expect("Error escribiendo separador");
+
+        println!("{} {}", "📝 Historial guardado en:".bright_yellow(), log_file.display().to_string().bright_cyan());
+
+        let rag = RAGSystem::new("./doc_input");
+        println!("{} {}", "📁 Directorio de documentos:".bright_yellow(), "./doc_input".bright_cyan());
+
+        Self {
+            client: OllamaClient::new(),
+            model,
+            messages: Vec::new(),
+            log_file,
+            rag,
+            web_scraper: WebScraper::new(),
+            conversation_manager: ConversationManager::new(),
+        }
+    }
+
+    fn append_to_log(&self, role: &str, content: &str) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_file)?;
+
+        let timestamp = Local::now().format("%H:%M:%S");
+        writeln!(file, "[{}] {}:", timestamp, role)?;
+        writeln!(file, "{}", content)?;
+        writeln!(file, "---")?;
+        Ok(())
+    }
+
+    pub async fn send_message(&mut self, user_input: String) -> Result<()> {
+        self.append_to_log("Usuario", &user_input)?;
+
+        let final_message = if self.rag.chunks.is_empty() {
+            user_input.clone()
+        } else {
+            println!("{}", "🔍 Buscando en tus documentos...".bright_yellow());
+            
+            let context = self.rag.get_relevant_context(&user_input, 5);
+            
+            if context.is_empty() {
+                println!("{}", "⚠️ No encontré información relevante en tus documentos".bright_yellow());
+                println!("{}", "💡 Sugerencia: Intenta con /search para ver qué términos funcionan".bright_cyan());
+                user_input.clone()
+            } else {
+                println!("{}", "✅ Contexto encontrado! Procesando respuesta...".bright_green());
+                
+                format!(
+                    "{}\n\n{}",
+                    context, user_input
+                )
+            }
+        };
+        
+        if final_message.len() > 500 {
+            println!("{}", format!("📤 Prompt (primeros 500 chars):\n{}", 
+                &final_message[..500]).bright_black());
+        }
+
+        self.messages.push(Message {
+            role: "user".to_string(),
+            content: final_message,
+        });
+
+        let request = ChatRequest {
+            model: self.model.clone(),
+            messages: self.messages.clone(),
+            stream: true,
+        };
+
+        println!("{}", format!("\n🤖 {} está pensando...", self.model).bright_green());
+
+        let response = self.client.send_message(&request).await?;
+
+        let mut stream = response.bytes_stream();
+        let mut assistant_response = String::new();
+
+        print!("{} ", format!("{}:", self.model).bright_blue());
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if let Ok(text) = String::from_utf8(chunk.to_vec()) {
+                for line in text.lines() {
+                    if line.is_empty() { continue; }
+                    
+                    if let Ok(stream_resp) = serde_json::from_str::<crate::ollama::StreamResponse>(line) {
+                        if let Some(msg) = stream_resp.message {
+                            assistant_response.push_str(&msg.content);
+                            print!("{}", msg.content);
+                            io::stdout().flush()?;
+                        }
+                    }
+                }
+            }
+        }
+
+        println!();
+        self.append_to_log(&self.model, &assistant_response)?;
+
+        self.messages.push(Message {
+            role: "assistant".to_string(),
+            content: assistant_response,
+        });
+
+        if self.messages.len() % 5 == 0 && self.messages.len() > 0 {
+            let _ = self.save_conversation(None);
+            println!("\n{}", "💾 Auto-guardado realizado.".bright_black());
+        }
+
+        Ok(())
+    }
+
+    pub async fn process_web_url(&mut self, url: &str, question: Option<&str>) -> Result<()> {
+        match self.web_scraper.fetch_url_text(url).await {
+            Ok(content) => {
+                let max_len = 200000;
+                let trimmed_content = if content.len() > max_len {
+                    format!("{}... [texto truncado]", &content[..max_len])
+                } else {
+                    content
+                };
+                
+                let prompt = if let Some(q) = question {
+                    format!(
+                        "He leído el siguiente contenido de la página web '{}':\n\n{}\n\nBasándote SOLO en este contenido, responde a la siguiente pregunta: {}\n\nSi la información no está en el texto, indícalo claramente.",
+                        url, trimmed_content, q
+                    )
+                } else {
+                    format!(
+                        "Por favor, proporciona un resumen claro y conciso del siguiente contenido de la página web '{}':\n\n{}",
+                        url, trimmed_content
+                    )
+                };
+                
+                self.send_message(prompt).await?;
+            }
+            Err(e) => {
+                println!("{}: {}", "Error al acceder a la URL".bright_red(), e);
+                println!("{}", "💡 Sugerencia: Algunas páginas con JavaScript no se pueden extraer fácilmente.".bright_yellow());
+                println!("{}", "   También puedes probar con: /wiki <término> para buscar en Wikipedia".bright_cyan());
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn search_wikipedia(&mut self, query: &str) -> Result<()> {
+        match self.web_scraper.search_wikipedia(query).await {
+            Ok(content) => {
+                let prompt = format!(
+                    "Basándote en la siguiente información de Wikipedia, responde a la consulta del usuario de manera clara y precisa:\n\n{}\n\nConsulta original: {}",
+                    content, query
+                );
+                self.send_message(prompt).await?;
+            }
+            Err(e) => {
+                println!("{}: {}", "Error en búsqueda de Wikipedia".bright_red(), e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn show_help(&self) {
+        println!("\n{}", "=== Comandos disponibles ===".bright_yellow());
+        println!("{}  - Salir del programa", "/exit".bright_cyan());
+        println!("{}  - Limpiar pantalla y contexto", "/clear".bright_cyan());
+        println!("{}  - Mostrar estadísticas", "/stats".bright_cyan());
+        println!("{}  - Mostrar ubicación del log", "/log".bright_cyan());
+        println!("{}  - Cargar documentos (RAG)", "/load".bright_cyan());
+        println!("{}  - Buscar en documentos (debug)", "/search <término>".bright_cyan());
+        println!("{}  - Diagnóstico RAG", "/debug".bright_cyan());
+        println!("{}  - Leer una página web", "/web <URL>".bright_cyan());
+        println!("{}  - Leer web y preguntar", "/web <URL> | <pregunta>".bright_cyan());
+        println!("{}  - Buscar en Wikipedia", "/wiki <término>".bright_cyan());
+        println!("{}  - Cambiar de modelo", "/switch <modelo>".bright_cyan());
+        println!("{}  - Guardar conversación", "/save [nombre]".bright_cyan());
+        println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());
+        println!("{}  - Listar conversaciones", "/history".bright_cyan());
+        println!("{}  - Mostrar historial actual", "/show".bright_cyan());
+        println!("{}  - Mostrar esta ayuda", "/help".bright_cyan());
+        println!();
+        println!("{}", "=== Entrada Multilínea ===".bright_green());
+        println!("{}  - Usa triple comillas para entrada multilínea", "\"\"\"".bright_cyan());
+        println!("{}", "Ejemplo:".bright_white());
+        println!("{}", "  Tú > \"\"\" Este es un texto".bright_black());
+        println!("{}", "  ... con múltiples líneas".bright_black());
+        println!("{}", "  ... y termina con \"\"\"".bright_black());
+        println!();
+    }
+
+    pub fn show_stats(&self) {
+        println!("\n{}", "=== Estadísticas de la sesión ===".bright_yellow());
+        println!("Modelo actual: {}", self.model.bright_cyan());
+        println!("Mensajes: {}", self.messages.len().to_string().bright_cyan());
+        println!("Documentos: {} fragmentos", self.rag.chunks.len().to_string().bright_cyan());
+        println!("Log: {}", self.log_file.display().to_string().bright_cyan());
+        println!();
+    }
+
+    pub fn show_log_location(&self) {
+        println!("\n{} {}", "📁 Archivo de log:".bright_yellow(), self.log_file.display().to_string().bright_cyan());
+        println!("{} cat {}", "Para verlo:".bright_white(), self.log_file.display().to_string().bright_green());
+        println!();
+    }
+
+    pub fn search_documents(&self, query: &str) {
+        if self.rag.chunks.is_empty() {
+            println!("{}", "⚠️ No hay documentos cargados. Usa /load primero.".bright_yellow());
+            return;
+        }
+
+        println!("{}", format!("🔎 Buscando: '{}'", query).bright_cyan());
+        
+        let results = self.rag.search(query, 5);
+        if results.is_empty() {
+            println!("{}", "🔍 No se encontraron resultados.".bright_yellow());
+            println!("{}", "💡 Sugerencias:".bright_cyan());
+            println!("   - Verifica que los documentos se cargaron correctamente");
+            println!("   - Usa palabras más específicas o términos clave del documento");
+            println!("   - Revisa con /stats cuántos fragmentos se cargaron");
+            return;
+        }
+
+        println!("\n{}", "=== RESULTADOS DE BÚSQUEDA ===".bright_green());
+        for (i, (chunk, score)) in results.iter().enumerate() {
+            println!("{}. [{}] Relevancia: {:.1}%", 
+                i + 1, 
+                chunk.source.bright_cyan(),
+                score * 100.0
+            );
+            println!("   {}", chunk.text.chars().take(300).collect::<String>());
+            println!();
+        }
+        
+        println!("{}", "💡 Para preguntar sobre este documento, simplemente escribe tu pregunta.".bright_cyan());
+    }
+
+    pub fn debug_rag(&self) {
+        self.rag.debug_info();
+    }
+
+    pub async fn switch_model(&mut self, new_model: String, keep_context: bool) -> Result<()> {
+        println!("{}", format!("🔄 Cambiando de {} a {}...", self.model, new_model).bright_yellow());
+        
+        match self.client.verify_model(&new_model).await {
+            Ok(true) => {
+                if !keep_context {
+                    self.messages.clear();
+                    println!("{}", "🧹 Historial limpiado.".bright_yellow());
+                }
+                self.model = new_model.clone();
+                println!("{}", format!("✅ Modelo cambiado a: {}", self.model).bright_green());
+                self.append_to_log("Sistema", &format!("Modelo cambiado a: {}", new_model))?;
+                Ok(())
+            }
+            _ => {
+                println!("{}", format!("⚠️ No se pudo verificar el modelo '{}'. Asegúrate de que esté descargado.", new_model).bright_yellow());
+                Err(anyhow::anyhow!("Modelo no disponible"))
+            }
+        }
+    }
+
+    pub fn save_conversation(&self, name: Option<&str>) -> Result<PathBuf> {
+        self.conversation_manager.save_conversation(&self.model, &self.messages, name)
+    }
+
+    pub fn load_conversation(&mut self, name: &str) -> Result<()> {
+        let saved = self.conversation_manager.load_conversation(name)?;
+        
+        self.messages = saved.messages;
+        
+        println!("{}", "✅ Conversación cargada exitosamente".bright_green());
+        println!("{} {}", "📝 Modelo original:", saved.model.bright_cyan());
+        println!("{} {}", "📅 Creada:", saved.created_at.bright_cyan());
+        println!("{} {}", "💬 Mensajes:", saved.message_count.to_string().bright_cyan());
+        
+        if self.model != saved.model {
+            println!("{}", format!("⚠️ La conversación fue creada con '{}' pero estás usando '{}'", saved.model, self.model).bright_yellow());
+            println!("{}", "   Puedes continuar igualmente, pero la calidad puede variar.".bright_yellow());
+        }
+        
+        Ok(())
+    }
+
+    pub fn list_conversations(&self) -> Result<()> {
+        self.conversation_manager.list_conversations()
+    }
+
+    pub fn show_history(&self) {
+        if self.messages.is_empty() {
+            println!("{}", "💬 No hay mensajes en la conversación actual.".bright_yellow());
+            return;
+        }
+
+        println!("\n{}", "=== HISTORIAL DE LA CONVERSACIÓN ===".bright_green());
+        for (i, msg) in self.messages.iter().enumerate() {
+            let role_color = if msg.role == "user" { "🟢" } else { "🔵" };
+            let role_name = if msg.role == "user" { "Usuario" } else { self.model.as_str() };
+            
+            println!("{}", format!("{}. {} {}:", i + 1, role_color, role_name).bright_white());
+            let preview = if msg.content.len() > 100 {
+                format!("{}...", &msg.content[..100])
+            } else {
+                msg.content.clone()
+            };
+            println!("   {}\n", preview);
+        }
+    }
+
+    pub fn update_log_file(&mut self) -> Result<()> {
+        let log_dir = PathBuf::from("chat_logs");
+        if !log_dir.exists() {
+            std::fs::create_dir_all(&log_dir)?;
+        }
+
+        let timestamp = Local::now().format("%Y%m%d_%H%M%S");
+        let log_file = log_dir.join(format!("continuacion_{}.txt", timestamp));
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_file)?;
+
+        writeln!(file, "=== Conversación Continuada ===")?;
+        writeln!(file, "Modelo: {}", self.model)?;
+        writeln!(file, "Fecha continuacion: {}", Local::now().format("%Y-%m-%d %H:%M:%S"))?;
+        writeln!(file, "================================\n")?;
+
+        for msg in &self.messages {
+            let role = if msg.role == "user" { "Usuario" } else { &self.model };
+            writeln!(file, "[{}]:", role)?;
+            writeln!(file, "{}\n---", msg.content)?;
+        }
+
+        self.log_file = log_file;
+        println!("{} {}", "📝 Nuevo log creado:".bright_yellow(), self.log_file.display().to_string().bright_cyan());
+        
+        Ok(())
+    }
+}
+
+pub fn show_welcome_banner() {
+    println!("{}", r#"
+    ╔═══════════════════════════════════════════╗
+    ║     Local CLI con RAG + Web               ║
+    ║     Conexión: Ollama local                ║
+    ║     📝 Guardado automático                ║
+    ║     📚 RAG con documentos                 ║
+    ║     🌐 Web scraping mejorado              ║
+    ╚═══════════════════════════════════════════╝
+    "#.bright_green());
+}
+
+pub fn show_model_selection_menu() {
+    println!("\n{}", "=== SELECCIÓN DE MODELO ===".bright_yellow());
+    println!("{}", "1. Llama 3.2 3B (Recomendado)".bright_cyan());
+    println!("{}", "2. DeepSeek R1 7B (Más potente)".bright_cyan());
+    println!("{}", "3. Phi-3.5 (Bueno para contexto largo)".bright_cyan());
+    println!("{}", "4. Ingresar modelo personalizado".bright_cyan());
+    println!("{}", "5. Salir".bright_red());
+    println!();
+}
+
+pub async fn select_model(client: &OllamaClient) -> Result<String> {
+    let available_models = client.get_available_models().await;
+    
+    if !available_models.is_empty() {
+        println!("{}", format!("📦 Modelos disponibles: {}", available_models.join(", ")).bright_green());
+    }
+    
+    loop {
+        show_model_selection_menu();
+        
+        print!("{}", "Selecciona una opción (1-5): ".bright_green());
+        io::stdout().flush()?;
+        
+        let mut choice = String::new();
+        io::stdin().read_line(&mut choice)?;
+        let choice = choice.trim();
+        
+        match choice {
+            "1" => {
+                let model = "llama3.2:3b".to_string();
+                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
+                return Ok(model);
+            }
+            "2" => {
+                let model = "deepseek-r1:7b".to_string();
+                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
+                return Ok(model);
+            }
+            "3" => {
+                let model = "phi3.5".to_string();
+                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
+                return Ok(model);
+            }
+            "4" => {
+                print!("{}", "Ingresa el nombre del modelo: ".bright_cyan());
+                io::stdout().flush()?;
+                let mut custom_model = String::new();
+                io::stdin().read_line(&mut custom_model)?;
+                let custom_model = custom_model.trim().to_string();
+                if !custom_model.is_empty() {
+                    println!("{}", format!("✅ Seleccionado: {}", custom_model).bright_green());
+                    return Ok(custom_model);
+                }
+            }
+            "5" => {
+                println!("{}", "¡Hasta luego!".bright_yellow());
+                std::process::exit(0);
+            }
+            _ => {
+                println!("{}", "❌ Opción no válida.".bright_red());
+            }
+        }
+    }
+}

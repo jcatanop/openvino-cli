@@ -1,5 +1,7 @@
 /target
 /.vscode/sftp.json
+
+# Directories
 /chat_logs
 /doc_input
-
+/conversaciones
