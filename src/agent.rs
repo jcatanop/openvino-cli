@@ -98,7 +98,7 @@ pub(crate) fn parse_config(content: &str) -> Result<AgentsConfig> {
     Ok(config)
 }
 
-/// Separa "/agente <id> <tarea>" en el agente y la tarea. Si la primera palabra no es un id,
+/// Separa "/agent <id> <tarea>" en el agente y la tarea. Si la primera palabra no es un id,
 /// se usa el primer agente de la lista con el texto completo como tarea.
 pub fn split_agent_task<'a>(agents: &'a [Agent], input: &'a str) -> (&'a Agent, &'a str) {
     let input = input.trim();

@@ -192,12 +192,12 @@ impl ModelCLI {
         Ok(())
     }
 
-    /// Ejecuta "/agente [id] <tarea>" con el agente indicado (o el primero de agents.toml).
+    /// Ejecuta "/agent [id] <tarea>" con el agente indicado (o el primero de agents.toml).
     pub async fn run_agent(&mut self, input: &str) -> Result<()> {
         let config = load_config(Path::new(AGENTS_FILE))?;
         let (agent, task) = split_agent_task(&config.agents, input);
         if task.is_empty() {
-            anyhow::bail!("Falta la tarea. Uso: /agente {} <tarea>", agent.id);
+            anyhow::bail!("Falta la tarea. Uso: /agent {} <tarea>", agent.id);
         }
         let model = agent.model.clone().unwrap_or_else(|| self.model.clone());
         self.ensure_model_installed(&model, &agent.name).await?;
@@ -206,7 +206,7 @@ impl ModelCLI {
         let workspace = Workspace::new(WORKSPACE_DIR)?;
         println!("{}", format!("🤖 {} con {} en {}", agent.name, model, workspace.root().display()).bright_green());
         println!("{}", "   Te pediré confirmación antes de escribir archivos o ejecutar comandos.".bright_black());
-        self.append_to_log(&format!("Usuario (/agente {})", agent.id), task)?;
+        self.append_to_log(&format!("Usuario (/agent {})", agent.id), task)?;
 
         let summary = agent.run(&self.client, &model, &workspace, task, config.vision.as_ref(), &mut ConsoleApprover::new()).await?;
         println!("\n{} {}", format!("{}:", agent.name).bright_blue(), summary);
@@ -214,7 +214,7 @@ impl ModelCLI {
         Ok(())
     }
 
-    /// "/proyecto <descripción>": el orquestador planifica, pide confirmación y reparte
+    /// "/project <descripción>": el orquestador planifica, pide confirmación y reparte
     /// las tareas entre los agentes, que trabajan en ./workspace/<carpeta del proyecto>.
     pub async fn run_project(&mut self, description: &str) -> Result<()> {
         let config = load_config(Path::new(AGENTS_FILE))?;
@@ -245,7 +245,7 @@ impl ModelCLI {
         }
 
         let workspace = Workspace::new(&project_dir)?;
-        self.append_to_log("Usuario (/proyecto)", description)?;
+        self.append_to_log("Usuario (/project)", description)?;
         let started = std::time::Instant::now();
         let mut approver = ConsoleApprover::new();
         let outcomes = orchestrator::run_plan(&self.client, &config, &self.model, &workspace, description, &plan, &mut approver).await;
@@ -286,7 +286,7 @@ impl ModelCLI {
         Ok(())
     }
 
-    /// "/calibrar": prueba los modelos locales, recomienda uno por rol, deja elegir y
+    /// "/set_agents": prueba los modelos locales, recomienda uno por rol, deja elegir y
     /// actualiza agents.toml.
     pub async fn calibrate_models(&mut self) -> Result<()> {
         let config = load_config(Path::new(AGENTS_FILE))?;
@@ -417,7 +417,7 @@ impl ModelCLI {
             println!("   Modelo: {}", model);
             println!("   Herramientas: {}", agent.tools.join(", ").bright_black());
         }
-        println!("\n{}", "Uso: /agente <id> <tarea>   (edita agents.toml para cambiar modelos o instrucciones)".bright_black());
+        println!("\n{}", "Uso: /agent <id> <tarea>   (edita agents.toml para cambiar modelos o instrucciones)".bright_black());
         Ok(())
     }
 
@@ -449,10 +449,10 @@ impl ModelCLI {
         println!("{}  - Leer una página web", "/web <URL>".bright_cyan());
         println!("{}  - Leer web y preguntar", "/web <URL> | <pregunta>".bright_cyan());
         println!("{}  - Buscar en Wikipedia", "/wiki <término>".bright_cyan());
-        println!("{}  - Listar agentes de agents.toml", "/agentes".bright_cyan());
-        println!("{}  - Encargar una tarea a un agente en ./workspace", "/agente [id] <tarea>".bright_cyan());
-        println!("{}  - El orquestador reparte un proyecto entre los agentes", "/proyecto <descripción>".bright_cyan());
-        println!("{}  - Probar los modelos locales y asignarlos a cada rol", "/calibrar".bright_cyan());
+        println!("{}  - Listar agentes de agents.toml", "/agents".bright_cyan());
+        println!("{}  - Encargar una tarea a un agente en ./workspace", "/agent [id] <tarea>".bright_cyan());
+        println!("{}  - El orquestador reparte un proyecto entre los agentes", "/project <descripción>".bright_cyan());
+        println!("{}  - Probar los modelos locales y asignarlos a cada rol", "/set_agents".bright_cyan());
         println!("{}  - Cambiar de modelo", "/switch <modelo>".bright_cyan());
         println!("{}  - Guardar conversación", "/save [nombre]".bright_cyan());
         println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());

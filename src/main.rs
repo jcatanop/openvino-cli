@@ -217,37 +217,37 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            cmd if cmd.starts_with("/proyecto ") => {
-                let description = cmd.trim_start_matches("/proyecto ").trim();
+            cmd if cmd == "/project" || cmd.starts_with("/project ") => {
+                let description = cmd.trim_start_matches("/project").trim();
                 if !description.is_empty() {
                     if let Err(e) = cli.run_project(description).await {
                         println!("{}: {:#}", "Error".bright_red(), e);
                     }
                 } else {
-                    println!("{}", "Uso: /proyecto <descripción del proyecto>".bright_yellow());
+                    println!("{}", "Uso: /project <descripción del proyecto>".bright_yellow());
                 }
                 continue;
             }
-            "/calibrar" => {
+            "/set_agents" => {
                 if let Err(e) = cli.calibrate_models().await {
                     println!("{}: {:#}", "Error".bright_red(), e);
                 }
                 continue;
             }
-            "/agentes" => {
+            "/agents" => {
                 if let Err(e) = cli.list_agents().await {
                     println!("{}: {:#}", "Error".bright_red(), e);
                 }
                 continue;
             }
-            cmd if cmd.starts_with("/agente ") => {
-                let task = cmd.trim_start_matches("/agente ").trim();
+            cmd if cmd == "/agent" || cmd.starts_with("/agent ") => {
+                let task = cmd.trim_start_matches("/agent").trim();
                 if !task.is_empty() {
                     if let Err(e) = cli.run_agent(task).await {
                         println!("{}: {:#}", "Error".bright_red(), e);
                     }
                 } else {
-                    println!("{}", "Uso: /agente [id] <tarea>".bright_yellow());
+                    println!("{}", "Uso: /agent [id] <tarea>".bright_yellow());
                 }
                 continue;
             }

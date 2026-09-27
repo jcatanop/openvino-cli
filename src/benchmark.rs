@@ -387,7 +387,7 @@ pub struct Role {
 pub fn roles(config: &AgentsConfig) -> Vec<Role> {
     let mut roles = vec![Role {
         key: RoleKey::Orchestrator,
-        label: "Orquestador (planifica /proyecto)".to_string(),
+        label: "Orquestador (planifica /project)".to_string(),
         current_model: config.orchestrator.model.clone(),
         required: vec![Skill::Planning],
     }];

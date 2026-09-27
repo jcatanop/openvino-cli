@@ -1,7 +1,7 @@
-# Agentes disponibles para /agente <id> <tarea>
+# Agentes disponibles para /agent <id> <tarea>
 #
 # Campos de cada [[agent]]:
-#   id          - nombre corto para invocarlo (p. ej. /agente textos ...)
+#   id          - nombre corto para invocarlo (p. ej. /agent textos ...)
 #   name        - nombre que se muestra en pantalla
 #   description - qué hace el agente; el orquestador lo usa para repartir las tareas
 #   model       - modelo de Ollama; si se omite, se usa el modelo seleccionado en el chat
@@ -12,7 +12,7 @@
 #   prompt      - instrucciones del rol. Las reglas de uso de herramientas y del workspace
 #                 se añaden automáticamente, no hace falta repetirlas aquí.
 #
-# El primer agente de la lista es el que se usa con /agente <tarea> sin indicar id.
+# El primer agente de la lista es el que se usa con /agent <tarea> sin indicar id.
 # Los cambios en este archivo se aplican sin reiniciar el programa.
 #
 # Consejo: si varios agentes usan el mismo modelo, Ollama no tiene que cargar
@@ -22,7 +22,7 @@
 #   batiai/gemma4-e4b:q4 ~5 s por paso | llama3.1:8b ~8 s | gemma4:12b ~12 s
 #   gemma4:12b con razonamiento activado: 2 a 6 minutos por paso.
 
-# Modelo que planifica /proyecto y reparte las tareas entre los agentes
+# Modelo que planifica /project y reparte las tareas entre los agentes
 [orchestrator]
 model = "batiai/gemma4-e4b:q4"
 think = false
