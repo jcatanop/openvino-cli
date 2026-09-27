@@ -5,6 +5,7 @@ mod persistence;
 mod cli;
 mod tools;
 mod agent;
+mod orchestrator;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -211,6 +212,17 @@ async fn main() -> Result<()> {
                     cli.search_wikipedia(query).await?;
                 } else {
                     println!("{}", "Uso: /wiki <término>".bright_yellow());
+                }
+                continue;
+            }
+            cmd if cmd.starts_with("/proyecto ") => {
+                let description = cmd.trim_start_matches("/proyecto ").trim();
+                if !description.is_empty() {
+                    if let Err(e) = cli.run_project(description).await {
+                        println!("{}: {:#}", "Error".bright_red(), e);
+                    }
+                } else {
+                    println!("{}", "Uso: /proyecto <descripción del proyecto>".bright_yellow());
                 }
                 continue;
             }

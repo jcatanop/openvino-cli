@@ -11,6 +11,7 @@ use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
 use crate::agent::{load_config, split_agent_task, ConsoleApprover, AGENTS_FILE};
 use crate::tools::Workspace;
+use crate::orchestrator;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
 
@@ -198,12 +199,7 @@ impl ModelCLI {
             anyhow::bail!("Falta la tarea. Uso: /agente {} <tarea>", agent.id);
         }
         let model = agent.model.clone().unwrap_or_else(|| self.model.clone());
-        if !matches!(self.client.verify_model(&model).await, Ok(true)) {
-            anyhow::bail!(
-                "El modelo '{}' del {} no está instalado. Cámbialo en {} o descárgalo con: ollama pull {}",
-                model, agent.name, AGENTS_FILE, model
-            );
-        }
+        self.ensure_model_installed(&model, &agent.name).await?;
 
         let workspace = Workspace::new(WORKSPACE_DIR)?;
         println!("{}", format!("🤖 {} con {} en {}", agent.name, model, workspace.root().display()).bright_green());
@@ -213,6 +209,65 @@ impl ModelCLI {
         let summary = agent.run(&self.client, &model, &workspace, task, &mut ConsoleApprover::new()).await?;
         println!("\n{} {}", format!("{}:", agent.name).bright_blue(), summary);
         self.append_to_log(&agent.name, &summary)?;
+        Ok(())
+    }
+
+    /// "/proyecto <descripción>": el orquestador planifica, pide confirmación y reparte
+    /// las tareas entre los agentes, que trabajan en ./workspace/<carpeta del proyecto>.
+    pub async fn run_project(&mut self, description: &str) -> Result<()> {
+        let config = load_config(Path::new(AGENTS_FILE))?;
+        let planner_model = config.orchestrator.model.clone().unwrap_or_else(|| self.model.clone());
+        self.ensure_model_installed(&planner_model, "orquestador").await?;
+
+        println!("{}", format!("🧭 Planificando el proyecto con {}...", planner_model).bright_yellow());
+        let started = std::time::Instant::now();
+        let plan = orchestrator::plan(&self.client, &config, &planner_model, description).await?;
+        println!("{}", format!("   ({} s)", started.elapsed().as_secs()).bright_black());
+        orchestrator::print_plan(&plan, &config.agents);
+
+        for task in &plan.tasks {
+            let agent = config.agents.iter().find(|a| a.id == task.agent).expect("plan validado");
+            let model = agent.model.clone().unwrap_or_else(|| self.model.clone());
+            self.ensure_model_installed(&model, &agent.name).await?;
+        }
+
+        let project_dir = Path::new(WORKSPACE_DIR).join(&plan.folder);
+        if project_dir.exists() {
+            println!("{}", format!("⚠️  La carpeta {} ya existe: los agentes podrán modificar su contenido.", project_dir.display()).bright_yellow());
+        }
+        if !ask_yes_no("¿Ejecutar este plan?") {
+            println!("{}", "Plan descartado. Puedes reformular la descripción y volver a intentarlo.".bright_yellow());
+            return Ok(());
+        }
+
+        let workspace = Workspace::new(&project_dir)?;
+        self.append_to_log("Usuario (/proyecto)", description)?;
+        let started = std::time::Instant::now();
+        let mut approver = ConsoleApprover::new();
+        let outcomes = orchestrator::run_plan(&self.client, &config, &self.model, &workspace, description, &plan, &mut approver).await;
+
+        let completed = outcomes.iter().filter(|o| o.result.is_ok()).count();
+        println!("\n{}", "=== RESULTADO DEL PROYECTO ===".bright_yellow());
+        println!("Tareas completadas: {}/{}  ({} s)", completed, plan.tasks.len(), started.elapsed().as_secs());
+        let mut report = String::new();
+        for outcome in &outcomes {
+            let status = if outcome.result.is_ok() { "✅" } else { "❌" };
+            println!("{} [{}] {}", status, outcome.agent_name.bright_cyan(), outcome.task);
+            report.push_str(&format!("{} [{}] {}\n", status, outcome.agent_name, outcome.task));
+        }
+        let files = workspace.execute("list_files", &serde_json::json!({}), &mut approver).await;
+        println!("\n{} {}\n{}", "📁 Archivos en".bright_yellow(), workspace.root().display(), files.bright_white());
+        self.append_to_log("Orquestador", &format!("{}\nArchivos:\n{}", report, files))?;
+        Ok(())
+    }
+
+    async fn ensure_model_installed(&self, model: &str, role: &str) -> Result<()> {
+        if !matches!(self.client.verify_model(model).await, Ok(true)) {
+            anyhow::bail!(
+                "El modelo '{}' ({}) no está instalado. Cámbialo en {} o descárgalo con: ollama pull {}",
+                model, role, AGENTS_FILE, model
+            );
+        }
         Ok(())
     }
 
@@ -267,6 +322,7 @@ impl ModelCLI {
         println!("{}  - Buscar en Wikipedia", "/wiki <término>".bright_cyan());
         println!("{}  - Listar agentes de agents.toml", "/agentes".bright_cyan());
         println!("{}  - Encargar una tarea a un agente en ./workspace", "/agente [id] <tarea>".bright_cyan());
+        println!("{}  - El orquestador reparte un proyecto entre los agentes", "/proyecto <descripción>".bright_cyan());
         println!("{}  - Cambiar de modelo", "/switch <modelo>".bright_cyan());
         println!("{}  - Guardar conversación", "/save [nombre]".bright_cyan());
         println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());
@@ -432,6 +488,22 @@ impl ModelCLI {
         println!("{} {}", "📝 Nuevo log creado:".bright_yellow(), self.log_file.display().to_string().bright_cyan());
         
         Ok(())
+    }
+}
+
+fn ask_yes_no(question: &str) -> bool {
+    loop {
+        print!("{} ", format!("{} [s/n]:", question).bright_green());
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
+            return false;
+        }
+        match answer.trim().to_lowercase().as_str() {
+            "s" | "si" | "sí" | "y" => return true,
+            "n" | "no" => return false,
+            _ => {}
+        }
     }
 }
 
