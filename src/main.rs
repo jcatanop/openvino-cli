@@ -129,11 +129,13 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            "/save" => {
-                print!("{}", "Nombre para la conversación (opcional, Enter para auto-nombrar): ".bright_cyan());
-                io::stdout().flush()?;
-                let mut name = String::new();
-                io::stdin().read_line(&mut name)?;
+            cmd if cmd == "/save" || cmd.starts_with("/save ") => {
+                let mut name = cmd.trim_start_matches("/save").trim().to_string();
+                if name.is_empty() {
+                    print!("{}", "Nombre para la conversación (opcional, Enter para auto-nombrar): ".bright_cyan());
+                    io::stdout().flush()?;
+                    io::stdin().read_line(&mut name)?;
+                }
                 let name = name.trim();
                 let name_option = if name.is_empty() { None } else { Some(name) };
                 if let Err(e) = cli.save_conversation(name_option) {
@@ -141,11 +143,13 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            "/context" => {
-                print!("{}", "Nombre de la conversación a cargar: ".bright_cyan());
-                io::stdout().flush()?;
-                let mut name = String::new();
-                io::stdin().read_line(&mut name)?;
+            cmd if cmd == "/context" || cmd.starts_with("/context ") => {
+                let mut name = cmd.trim_start_matches("/context").trim().to_string();
+                if name.is_empty() {
+                    print!("{}", "Nombre de la conversación a cargar: ".bright_cyan());
+                    io::stdout().flush()?;
+                    io::stdin().read_line(&mut name)?;
+                }
                 let name = name.trim();
                 if !name.is_empty() {
                     if let Err(e) = cli.load_conversation(name) {
@@ -181,8 +185,8 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            cmd if cmd.starts_with("/search ") => {
-                let query = cmd.trim_start_matches("/search ").trim();
+            cmd if cmd == "/search" || cmd.starts_with("/search ") => {
+                let query = cmd.trim_start_matches("/search").trim();
                 if !query.is_empty() {
                     cli.search_documents(query);
                 } else {
@@ -190,8 +194,8 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            cmd if cmd.starts_with("/web ") => {
-                let rest = cmd.trim_start_matches("/web ").trim();
+            cmd if cmd == "/web" || cmd.starts_with("/web ") => {
+                let rest = cmd.trim_start_matches("/web").trim();
                 if rest.contains('|') {
                     let parts: Vec<&str> = rest.split('|').collect();
                     let url = parts[0].trim();
@@ -208,8 +212,8 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            cmd if cmd.starts_with("/wiki ") => {
-                let query = cmd.trim_start_matches("/wiki ").trim();
+            cmd if cmd == "/wiki" || cmd.starts_with("/wiki ") => {
+                let query = cmd.trim_start_matches("/wiki").trim();
                 if !query.is_empty() {
                     cli.search_wikipedia(query).await?;
                 } else {
@@ -252,6 +256,11 @@ async fn main() -> Result<()> {
                 continue;
             }
             "" => continue,
+            cmd if looks_like_command(cmd) => {
+                println!("{} {}", "❌ Comando desconocido:".bright_red(), cmd.split_whitespace().next().unwrap_or(cmd));
+                println!("{}", "   Escribe /help para ver los comandos disponibles.".bright_yellow());
+                continue;
+            }
             _ => {
                 if let Err(e) = cli.send_message(input).await {
                     println!("{}: {}", "Error".bright_red(), e);
@@ -261,4 +270,25 @@ async fn main() -> Result<()> {
     }
     
     Ok(())
+}
+
+/// Una entrada es un comando si su primera palabra empieza por '/' y no contiene otra '/'
+/// (así una ruta como /home/usuario/notas.txt se puede enviar al modelo como texto).
+fn looks_like_command(input: &str) -> bool {
+    let first = input.split_whitespace().next().unwrap_or("");
+    first.len() > 1 && first.starts_with('/') && !first[1..].contains('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_unknown_commands_but_not_paths() {
+        assert!(looks_like_command("/proyecto una web"));
+        assert!(looks_like_command("/wikii"));
+        assert!(!looks_like_command("/home/usuario/notas.txt ¿qué contiene?"));
+        assert!(!looks_like_command("/"));
+        assert!(!looks_like_command("hola /help"));
+    }
 }
