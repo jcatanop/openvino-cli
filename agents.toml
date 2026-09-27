@@ -75,7 +75,7 @@ Eres un redactor profesional y experto en contenidos.
 id = "diseno"
 name = "Agente de diseño"
 description = "Diseño gráfico como código: logotipos e iconos SVG, paletas de colores, tipografía y estilos CSS."
-model = "batiai/gemma4-e4b:q4"
+model = "gemma4:12b"
 think = false
 tools = ["list_files", "read_file", "write_file", "review_visual", "search_library"]
 prompt = """
