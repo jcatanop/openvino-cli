@@ -35,45 +35,45 @@ async fn main() -> Result<()> {
     println!("{}", "📚 O busca en Wikipedia: /wiki inteligencia artificial".bright_magenta());
     
     fn read_multiline_input() -> Result<String> {
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    let input = input.trim();
-    
-    // Si comienza con """, leer hasta encontrar otro """
-    if input.starts_with("\"\"\"") {
-        let mut multiline_content = String::new();
-        let first_line = input.trim_start_matches("\"\"\"").trim();
-        if !first_line.is_empty() {
-            multiline_content.push_str(first_line);
-        }
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let input = input.trim();
         
-        loop {
-            print!("... ");
-            io::stdout().flush()?;
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            let line = line.trim();
-            
-            if line.ends_with("\"\"\"") {
-                let content = line.trim_end_matches("\"\"\"");
-                if !content.is_empty() {
-                    multiline_content.push('\n');
-                    multiline_content.push_str(content);
-                }
-                break;
-            } else {
-                if !multiline_content.is_empty() {
-                    multiline_content.push('\n');
-                }
-                multiline_content.push_str(line);
+        // Si comienza con """, leer hasta encontrar otro """
+        if input.starts_with("\"\"\"") {
+            let mut multiline_content = String::new();
+            let first_line = input.trim_start_matches("\"\"\"").trim();
+            if !first_line.is_empty() {
+                multiline_content.push_str(first_line);
             }
+            
+            loop {
+                print!("... ");
+                io::stdout().flush()?;
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                let line = line.trim();
+                
+                if line.ends_with("\"\"\"") {
+                    let content = line.trim_end_matches("\"\"\"");
+                    if !content.is_empty() {
+                        multiline_content.push('\n');
+                        multiline_content.push_str(content);
+                    }
+                    break;
+                } else {
+                    if !multiline_content.is_empty() {
+                        multiline_content.push('\n');
+                    }
+                    multiline_content.push_str(line);
+                }
+            }
+            
+            Ok(multiline_content)
+        } else {
+            Ok(input.to_string())
         }
-        
-        Ok(multiline_content)
-    } else {
-        Ok(input.to_string())
     }
-}
 
     loop {
         print!("\n{} ", "Tú >".bright_green());
