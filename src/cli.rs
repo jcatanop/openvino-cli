@@ -20,6 +20,15 @@ use crate::chat_log;
 use crate::benchmark;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
+/// La respuesta queda en la conversación y el modelo del chat (que no ve la imagen) la usa para
+/// las preguntas siguientes: por eso se piden todos los datos visibles, no solo los de la pregunta.
+const IMAGE_SYSTEM_PROMPT: &str = "Analizas imágenes para el usuario. Responde a su pregunta y, al final, añade una sección \
+'Datos de la imagen' con TODOS los textos, cifras y etiquetas visibles (por ejemplo, el valor de cada barra de un gráfico \
+o cada fila de una tabla), para que se pueda seguir trabajando con ellos sin ver la imagen. No inventes datos que no se vean. \
+Responde en español.";
+const IMAGE_DEFAULT_QUESTION: &str = "Describe esta imagen con detalle. Si contiene texto, transcríbelo. \
+Si es un gráfico o una tabla, explica qué datos muestra. Responde en español.";
+
 /// Historial a partir del cual se resumen los mensajes antiguos. En CPU el modelo lee unos 55
 /// tokens/s: 24.000 caracteres (~5.000 tokens) son ~1,5 min si Ollama no puede reutilizar su caché.
 const COMPACT_THRESHOLD_CHARS: usize = 24_000;
@@ -473,6 +482,58 @@ impl ModelCLI {
         let sources_text = format!("Fuentes consultadas:\n{}", sources.iter().map(|s| format!("- {}", s)).collect::<Vec<_>>().join("\n"));
         println!("{}", sources_text.bright_black());
         Ok(format!("{}\n\n{}", answer.trim_end(), sources_text))
+    }
+
+    /// "/image <ruta> | <pregunta>": pregunta al modelo con visión sobre una imagen. Sin pregunta,
+    /// la describe y transcribe su texto. La respuesta queda en la conversación.
+    pub async fn ask_about_image(&mut self, argument: &str) -> Result<()> {
+        if self.rag_only {
+            println!("{}", "🔒 El modo solo documentos (/RAG_only) está activado. Desactívalo con /RAG_only off.".bright_yellow());
+            return Ok(());
+        }
+        let (path_text, question) = match argument.split_once('|') {
+            Some((path, question)) => (path.trim(), question.trim()),
+            None => (argument.trim(), ""),
+        };
+        if path_text.is_empty() {
+            anyhow::bail!("Uso: /image <ruta de la imagen> | <pregunta>");
+        }
+        let path = expand_home(path_text);
+        if !path.is_file() {
+            anyhow::bail!("No existe la imagen '{}'", path.display());
+        }
+        let question = if question.is_empty() { IMAGE_DEFAULT_QUESTION } else { question };
+
+        let config = load_config(Path::new(AGENTS_FILE))?;
+        let vision = config.vision.as_ref().and_then(|v| v.model.clone())
+            .context("No hay un modelo con visión configurado en la sección [vision] de agents.toml")?;
+        self.ensure_model_installed(&vision, "visión").await?;
+        let image = image_as_base64(&path).await?;
+
+        self.append_to_log("Usuario (/image)", &format!("{}\n{}", path.display(), question))?;
+        println!("{}", format!("\n🖼️  {} está mirando la imagen (1-2 minutos en CPU)...", vision).bright_green());
+        let messages = [
+            AgentMessage::new("system", IMAGE_SYSTEM_PROMPT),
+            AgentMessage { images: vec![image], ..AgentMessage::new("user", question) },
+        ];
+        let label = format!("{}:", vision).bright_blue().to_string();
+        let mut header_shown = false;
+        let started = std::time::Instant::now();
+        let think = config.vision.as_ref().and_then(|v| v.think);
+        let reply = self.client.chat_stream(&vision, &messages, &[], think, None, |text| {
+            if !header_shown {
+                print!("{} ", label);
+                header_shown = true;
+            }
+            print!("{}", text);
+            let _ = io::stdout().flush();
+        }).await?;
+        println!("\n{}", format!("({} s)", started.elapsed().as_secs()).bright_black());
+        self.append_to_log(&format!("{} (imagen)", vision), &reply.content)?;
+        // En la conversación queda la pregunta y la respuesta, para poder seguir preguntando
+        self.messages.push(Message { role: "user".into(), content: format!("[Imagen: {}] {}", path.display(), question) });
+        self.messages.push(Message { role: "assistant".into(), content: reply.content.trim().to_string() });
+        Ok(())
     }
 
     /// "/refresh <url>": vuelve a descargar una página y actualiza su copia en la biblioteca.
@@ -1277,6 +1338,7 @@ impl ModelCLI {
         println!("{}  - Leer una página web", "/web <URL>".bright_cyan());
         println!("{}  - Leer web y preguntar", "/web <URL> | <pregunta>".bright_cyan());
         println!("{}  - Buscar en Wikipedia", "/wiki <término>".bright_cyan());
+        println!("{}  - Preguntar sobre una imagen (foto, captura, gráfico)", "/image <ruta> | <pregunta>".bright_cyan());
         println!("{}  - Listar agentes de agents.toml", "/agents".bright_cyan());
         println!("{}  - Encargar una tarea a un agente en ./workspace", "/agent [id] <tarea>".bright_cyan());
         println!("{}  - El orquestador reparte un proyecto nuevo entre los agentes", "/project <descripción>".bright_cyan());
@@ -1372,7 +1434,7 @@ impl ModelCLI {
     /// "/load": sincroniza los documentos de ./doc_input con la biblioteca.
     pub async fn load_documents(&self) -> Result<()> {
         println!("{}", format!("📂 Revisando {}...", library::DOCS_DIR).bright_yellow());
-        let report = library::global().sync_documents(Path::new(library::DOCS_DIR))?;
+        let report = library::sync_documents_with_ocr(Path::new(library::DOCS_DIR)).await?;
         if report.created_dir {
             println!("{}", format!("📁 Se creó la carpeta {}.", library::DOCS_DIR).bright_yellow());
             println!("{}", "   Copia ahí tus documentos (.pdf, .md, .txt) y vuelve a ejecutar /load.".bright_cyan());
@@ -1380,6 +1442,9 @@ impl ModelCLI {
         }
         for (source, error) in &report.errors {
             println!("{} {}: {}", "❌ Error procesando".bright_red(), source, error);
+        }
+        if !report.ocr.is_empty() {
+            println!("{}", format!("🔍 Leídos con OCR: {}", report.ocr.join(", ")).bright_black());
         }
         library::ensure_embeddings(&self.client, true).await;
         let library = library::global();
@@ -1662,6 +1727,25 @@ fn ask_line(question: &str) -> Result<String> {
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(answer.trim().to_string())
+}
+
+/// Imagen en base64 para el modelo. PNG y JPEG se envían tal cual; otros formatos se convierten
+/// a PNG con ffmpeg.
+async fn image_as_base64(path: &Path) -> Result<String> {
+    use base64::Engine;
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let bytes = if matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
+        std::fs::read(path)?
+    } else {
+        let converted = std::env::temp_dir().join(format!("ollama-cli-image-{}.png", std::process::id()));
+        let status = tokio::process::Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-i"]).arg(path).arg(&converted)
+            .status().await.context("No se pudo convertir la imagen (¿está instalado ffmpeg?)")?;
+        anyhow::ensure!(status.success(), "ffmpeg no pudo convertir {} a PNG", path.display());
+        let bytes = std::fs::read(&converted)?;
+        let _ = std::fs::remove_file(&converted);
+        bytes
+    };
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// Acepta rutas con ~ (carpeta personal).

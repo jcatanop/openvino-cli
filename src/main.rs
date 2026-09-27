@@ -14,6 +14,7 @@ mod library;
 mod skills;
 mod skill_review;
 mod council;
+mod ocr;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -281,6 +282,12 @@ async fn main() -> Result<()> {
             }
             cmd if cmd == "/skill" || cmd.starts_with("/skill ") => {
                 if let Err(e) = cli.skill_command(cmd.trim_start_matches("/skill").trim()).await {
+                    println!("{}: {:#}", "Error".bright_red(), e);
+                }
+                continue;
+            }
+            cmd if cmd == "/image" || cmd.starts_with("/image ") => {
+                if let Err(e) = cli.ask_about_image(cmd.trim_start_matches("/image").trim()).await {
                     println!("{}: {:#}", "Error".bright_red(), e);
                 }
                 continue;

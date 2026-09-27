@@ -83,6 +83,23 @@ struct IndexFile {
     entries: Vec<Entry>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingDocument {
+    pub path: PathBuf,
+    pub source: String,
+    pub title: String,
+    pub fingerprint: String,
+    pub existed: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct DocumentScan {
+    pub created_dir: bool,
+    pub pending: Vec<PendingDocument>,
+    pub unchanged: usize,
+    pub gone: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct SyncReport {
     pub created_dir: bool,
@@ -91,6 +108,8 @@ pub struct SyncReport {
     pub removed: Vec<String>,
     pub unchanged: usize,
     pub errors: Vec<(String, String)>,
+    /// Documentos cuyo texto se obtuvo con OCR
+    pub ocr: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -232,43 +251,65 @@ impl Library {
         self.index = index;
     }
 
-    /// Sincroniza los documentos de `docs_dir` con la biblioteca: añade los nuevos, vuelve a
-    /// procesar los modificados y quita los que ya no existen. Crea la carpeta si no existe.
-    pub fn sync_documents(&mut self, docs_dir: &Path) -> Result<SyncReport> {
-        let mut report = SyncReport::default();
+    /// Revisa `docs_dir` (creándola si no existe) y devuelve qué documentos hay que procesar,
+    /// cuántos no cambiaron y cuáles se borraron. No extrae texto: eso puede tardar (OCR).
+    pub fn scan_documents(&self, docs_dir: &Path, include_images: bool) -> Result<DocumentScan> {
+        let mut scan = DocumentScan::default();
         if !docs_dir.exists() {
             fs::create_dir_all(docs_dir)?;
-            report.created_dir = true;
+            scan.created_dir = true;
         }
         let mut present = Vec::new();
         for entry in WalkDir::new(docs_dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
             let path = entry.path();
-            let source = document_source(path);
-            let Ok(print) = fingerprint(path) else { continue };
-            if self.get(&source).is_some_and(|e| e.fingerprint == print) {
-                present.push(source);
-                report.unchanged += 1;
+            let supported = extract_document_text_supported(path) || (include_images && crate::ocr::is_image(path));
+            if !supported {
                 continue;
             }
-            let Some(extracted) = extract_document_text(path) else { continue };
-            println!("{} {}", "📄 Procesando:".bright_cyan(), source);
-            match extracted {
-                Ok(text) if !text.trim().is_empty() => {
-                    let existed = self.get(&source).is_some();
-                    let title = path.file_name().map_or(source.clone(), |n| n.to_string_lossy().to_string());
-                    self.upsert(EntryKind::Document, &source, &title, &text, &print)?;
-                    if existed { report.updated.push(source.clone()) } else { report.added.push(source.clone()) }
-                    present.push(source);
-                }
-                Ok(_) => report.errors.push((source, "no contiene texto (¿es un PDF escaneado?)".to_string())),
-                Err(e) => report.errors.push((source, e.to_string())),
+            let source = document_source(path);
+            let Ok(print) = fingerprint(path) else { continue };
+            present.push(source.clone());
+            if self.get(&source).is_some_and(|e| e.fingerprint == print) {
+                scan.unchanged += 1;
+                continue;
             }
+            scan.pending.push(PendingDocument {
+                path: path.to_path_buf(),
+                title: path.file_name().map_or(source.clone(), |n| n.to_string_lossy().to_string()),
+                existed: self.get(&source).is_some(),
+                source,
+                fingerprint: print,
+            });
         }
-        let gone: Vec<String> = self.entries.iter()
+        scan.gone = self.entries.iter()
             .filter(|e| e.kind == EntryKind::Document && !present.contains(&e.source))
             .map(|e| e.source.clone())
             .collect();
-        for source in gone {
+        Ok(scan)
+    }
+
+    pub fn apply_document(&mut self, document: &PendingDocument, text: &str) -> Result<()> {
+        self.upsert(EntryKind::Document, &document.source, &document.title, text, &document.fingerprint)
+    }
+
+    /// Sincroniza los documentos sin OCR (la versión completa, con OCR, es `sync_documents_with_ocr`).
+    #[cfg(test)]
+    pub fn sync_documents(&mut self, docs_dir: &Path) -> Result<SyncReport> {
+        let scan = self.scan_documents(docs_dir, false)?;
+        let mut report = SyncReport { created_dir: scan.created_dir, unchanged: scan.unchanged, ..Default::default() };
+        for document in &scan.pending {
+            println!("{} {}", "📄 Procesando:".bright_cyan(), document.source);
+            match extract_document_text(&document.path) {
+                Some(Ok(text)) if !text.trim().is_empty() => {
+                    self.apply_document(document, &text)?;
+                    if document.existed { report.updated.push(document.source.clone()) } else { report.added.push(document.source.clone()) }
+                }
+                Some(Ok(_)) => report.errors.push((document.source.clone(), "no contiene texto (¿es un PDF escaneado?)".to_string())),
+                Some(Err(e)) => report.errors.push((document.source.clone(), e.to_string())),
+                None => {}
+            }
+        }
+        for source in scan.gone {
             self.remove(&source)?;
             report.removed.push(source);
         }
@@ -354,6 +395,69 @@ impl Library {
     /// Instrucciones e índice de la biblioteca para el prompt del modelo (vacío si no hay nada).
     pub fn prompt_section(&self) -> Option<String> {
         (!self.is_empty()).then(|| format!("{}\n{}", LIBRARY_PROMPT, self.overview()))
+    }
+}
+
+fn extract_document_text_supported(path: &Path) -> bool {
+    path.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "pdf" | "md" | "txt" | "text"))
+}
+
+/// Sincroniza doc_input con la biblioteca. Los PDF escaneados (sin texto) y las imágenes se leen
+/// con OCR si tesseract está instalado. La biblioteca no se bloquea mientras se extrae el texto.
+pub async fn sync_documents_with_ocr(docs_dir: &Path) -> Result<SyncReport> {
+    let languages = crate::ocr::language_argument(&crate::ocr::installed_languages().await);
+    let scan = global().scan_documents(docs_dir, languages.is_some())?;
+    let mut report = SyncReport { created_dir: scan.created_dir, unchanged: scan.unchanged, ..Default::default() };
+    for document in &scan.pending {
+        println!("{} {}", "📄 Procesando:".bright_cyan(), document.source);
+        match extract_with_ocr(&document.path, languages.as_deref()).await {
+            Ok((text, used_ocr)) => {
+                global().apply_document(document, &text)?;
+                if used_ocr {
+                    report.ocr.push(document.source.clone());
+                }
+                if document.existed { report.updated.push(document.source.clone()) } else { report.added.push(document.source.clone()) }
+            }
+            // Si un documento modificado no se puede leer, se conserva la versión anterior
+            Err(e) => report.errors.push((document.source.clone(), format!("{:#}", e))),
+        }
+    }
+    for source in scan.gone {
+        global().remove(&source)?;
+        report.removed.push(source);
+    }
+    Ok(report)
+}
+
+/// Texto de un documento; usa OCR para imágenes y PDF sin capa de texto. Devuelve si usó OCR.
+async fn extract_with_ocr(path: &Path, languages: Option<&str>) -> Result<(String, bool)> {
+    use crate::ocr;
+    let no_ocr = "no contiene texto legible; para PDF escaneados o imágenes instala tesseract (sudo apt install tesseract-ocr)";
+    if ocr::is_image(path) {
+        let languages = languages.context(no_ocr)?;
+        let text = ocr::ocr_image(path, languages).await?;
+        anyhow::ensure!(!text.trim().is_empty(), "la imagen no contiene texto reconocible");
+        return Ok((text, true));
+    }
+    let is_pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let extracted = extract_document_text(path).context("formato no admitido")?;
+    match (extracted, is_pdf, languages) {
+        (Ok(text), false, _) => {
+            anyhow::ensure!(!text.trim().is_empty(), "el archivo está vacío");
+            Ok((text, false))
+        }
+        (Ok(text), true, _) if !ocr::looks_scanned(&text) => Ok((text, false)),
+        // PDF sin texto (o que no se pudo leer como texto): probablemente escaneado
+        (result, true, Some(languages)) => {
+            println!("{}", "   🔍 Parece un PDF escaneado: reconociendo el texto (OCR), puede tardar unos segundos por página...".bright_yellow());
+            let recognized = ocr::ocr_pdf(path, languages).await?;
+            let original = result.unwrap_or_default();
+            anyhow::ensure!(!recognized.trim().is_empty() || !original.trim().is_empty(), "no se encontró texto ni con OCR");
+            Ok(if recognized.chars().count() > original.chars().count() { (recognized, true) } else { (original, false) })
+        }
+        (Ok(text), true, None) if !text.trim().is_empty() => Ok((text, false)),
+        (Ok(_), true, None) => anyhow::bail!("{}", no_ocr),
+        (Err(e), _, _) => Err(e),
     }
 }
 

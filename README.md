@@ -34,6 +34,8 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 | `inkscape` | Revisión visual de SVG (`review_visual`) y prueba de visión de `/set_agents` | No |
 | `firefox` (versión 129 o posterior) | Leer páginas que generan su contenido con JavaScript, y revisión visual de páginas HTML (`review_visual`) | No |
 | `python3` | Prueba de código de `/set_agents` | No |
+| `tesseract` y `pdftoppm` (poppler-utils) | Leer PDF escaneados e imágenes con OCR en `/load` | No |
+| `ffmpeg` | `/image` con formatos distintos de PNG y JPEG | No |
 
 Los agentes necesitan modelos que admitan **herramientas** (tool calling) y la revisión visual un modelo con **visión**. `/set_agents` comprueba ambas cosas por ti.
 
@@ -93,6 +95,7 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/web <URL>` | Lee una página web y la resume |
 | `/web <URL> \| <pregunta>` | Lee una página web y responde la pregunta con su contenido |
 | `/wiki <término>` | Busca en Wikipedia en español |
+| `/image <ruta> \| <pregunta>` | Pregunta al modelo con visión sobre una imagen |
 | **Agentes** | |
 | `/agents` | Lista los agentes configurados y si su modelo está instalado |
 | `/agent [id] <tarea>` | Encarga una tarea a un agente; sin `id`, usa el primero de `agents.toml` |
@@ -126,7 +129,7 @@ La **biblioteca** (`library/`) guarda el texto de tus documentos y de todas las 
 
 **Qué entra en la biblioteca:**
 
-- **Tus documentos:** copia tus archivos (`.pdf`, `.md`, `.txt`, `.text`) en `doc_input/` y ejecuta `/load`. Solo se procesan los nuevos o modificados; si borras un archivo de `doc_input/`, el siguiente `/load` lo quita de la biblioteca. Si `doc_input/` no existe, `/load` la crea y te avisa.
+- **Tus documentos:** copia tus archivos (`.pdf`, `.md`, `.txt`, `.text`, e imágenes `.png`, `.jpg`, `.tif`...) en `doc_input/` y ejecuta `/load`. Los PDF escaneados (sin texto) y las imágenes se leen con OCR, ver [OCR](#pdf-escaneados-e-imágenes-ocr). Solo se procesan los nuevos o modificados; si borras un archivo de `doc_input/`, el siguiente `/load` lo quita de la biblioteca. Si `doc_input/` no existe, `/load` la crea y te avisa.
 - **Páginas web:** toda página leída con `/web` o con la herramienta `read_webpage` (en el chat o por un agente) se guarda automáticamente.
 
 **Cómo la usa el modelo:**
@@ -169,6 +172,35 @@ min_similarity = 0.55
 `nomic-embed-text` se entrenó sobre todo en inglés: entre preguntas en español y un documento en francés, las relacionadas quedaron entre 0.57 y 0.60 de similitud y las no relacionadas por debajo de 0.56, un margen estrecho. Si trabajas con varios idiomas, `bge-m3` (multilingüe) separa mejor; al cambiar de modelo, los vectores se recalculan solos.
 
 Para empezar de cero, borra la carpeta `library/`.
+
+### PDF escaneados e imágenes (OCR)
+
+Si un PDF de `doc_input` casi no tiene texto (porque es un escaneo), `/load` convierte sus páginas en imágenes con `pdftoppm` y las lee con `tesseract`. Las imágenes de `doc_input` (fotos de tickets, capturas de documentos) también se leen con OCR. El texto reconocido entra en la biblioteca como cualquier otro documento.
+
+```
+📄 Procesando: doc_input/factura-escaneada.pdf
+   🔍 Parece un PDF escaneado: reconociendo el texto (OCR), puede tardar unos segundos por página...
+   OCR página 1/1
+🔍 Leídos con OCR: doc_input/ticket.png, doc_input/factura-escaneada.pdf
+```
+
+- El OCR usa los idiomas instalados en tesseract, en este orden de preferencia: español, francés e inglés. Para textos en español instala su paquete: `sudo apt install tesseract-ocr-spa` (sin él, las letras como ñ, ¿ o ¡ pueden reconocerse mal).
+- Tarda unos segundos por página. Los PDF que combinan páginas con texto y páginas escaneadas se leen solo por la parte de texto.
+- Si tesseract no está instalado, los PDF escaneados y las imágenes se omiten con un aviso.
+
+### Preguntar sobre una imagen: /image
+
+`/image <ruta> | <pregunta>` pregunta al modelo con visión (`[vision]` de `agents.toml`, por defecto `gemma4:12b`) sobre una foto, una captura de pantalla, un gráfico o un diagrama. Sin pregunta, la describe y transcribe su texto.
+
+```
+Tú > /image ~/Descargas/ventas.png | ¿Qué muestra este gráfico y qué mes vendió menos?
+gemma4:12b: ...El mes que vendió menos fue Marzo, con 90 unidades.
+**Datos de la imagen:** Enero: 120 · Febrero: 180 · Marzo: 90
+Tú > ¿Cuántas unidades se vendieron en total?
+batiai/gemma4-e4b:q4: 120 + 180 + 90 = 390 unidades
+```
+
+La respuesta incluye siempre una sección "Datos de la imagen" con todos los textos y cifras visibles, y queda en la conversación: así puedes seguir preguntando con el modelo del chat, que no ve la imagen. Tarda de 40 segundos a 2 minutos en CPU. Los formatos distintos de PNG y JPEG se convierten con `ffmpeg`.
 
 ### Modo solo documentos: /RAG_only
 
@@ -608,6 +640,7 @@ src/
 ├── cli.rs           # Sesión de chat, selección de modelo y comandos de agentes
 ├── ollama.rs        # Cliente de la API de Ollama (chat, herramientas, métricas)
 ├── rag.rs           # Extracción de texto de documentos y búsqueda TF-IDF
+├── ocr.rs           # OCR con tesseract para PDF escaneados e imágenes
 ├── library.rs       # Biblioteca: documentos y páginas guardadas entre sesiones
 ├── web_scraper.rs   # Lectura de páginas web, Wikipedia y búsqueda en DuckDuckGo
 ├── browser.rs       # Firefox sin ventana (WebDriver BiDi) para páginas con JavaScript
@@ -637,7 +670,8 @@ Para ejecutar los tests: `cargo test`.
 
 - **Proyectos grandes:** al continuar un proyecto, el orquestador ve solo el inicio de cada archivo (unos 12.000 caracteres en total), así que en proyectos con muchos archivos puede no ver todo el contexto.
 - **Calidad con modelos pequeños:** en CPU conviene usar modelos pequeños, que a veces ignoran instrucciones o producen diseños sencillos. La revisión visual ayuda, pero no lo resuelve del todo.
-- **Búsqueda por significado aproximada:** con `nomic-embed-text` y documentos en otro idioma, algunas preguntas sin relación pueden superar el umbral (el modelo de `/RAG_only` responde entonces que no encontró la información). Los PDF escaneados (solo imagen) no se pueden leer.
+- **Búsqueda por significado aproximada:** con `nomic-embed-text` y documentos en otro idioma, algunas preguntas sin relación pueden superar el umbral (el modelo de `/RAG_only` responde entonces que no encontró la información).
+- **OCR:** la calidad depende de la nitidez del escaneo y de que el idioma esté instalado en tesseract.
 - **Páginas con JavaScript:** se leen con Firefox si está instalado; sin Firefox, esas páginas devuelven poco o ningún texto. Las páginas que requieren iniciar sesión o resolver un captcha no se pueden leer.
 - **Búsqueda web:** depende de que DuckDuckGo no bloquee las consultas; con muchas búsquedas seguidas puede bloquearlas durante un rato. Configurar Brave Search como alternativa evita quedarse sin búsqueda.
 - **Ejecución secuencial:** los agentes trabajan uno tras otro, no en paralelo.
