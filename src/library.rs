@@ -52,6 +52,8 @@ const RRF_K: f32 = 60.0;
 pub enum EntryKind {
     Web,
     Document,
+    /// Transcripción de un audio (/audio)
+    Audio,
 }
 
 impl EntryKind {
@@ -59,6 +61,7 @@ impl EntryKind {
         match self {
             EntryKind::Web => "web",
             EntryKind::Document => "documento",
+            EntryKind::Audio => "audio",
         }
     }
 }

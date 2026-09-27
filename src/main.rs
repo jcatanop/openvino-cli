@@ -18,6 +18,7 @@ mod ocr;
 mod export;
 mod memory;
 mod data;
+mod audio;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -320,6 +321,12 @@ async fn main() -> Result<()> {
             }
             cmd if cmd == "/data" || cmd.starts_with("/data ") => {
                 if let Err(e) = cli.analyze_data(cmd.trim_start_matches("/data")).await {
+                    println!("{}: {:#}", "Error".bright_red(), e);
+                }
+                continue;
+            }
+            cmd if cmd == "/audio" || cmd.starts_with("/audio ") => {
+                if let Err(e) = cli.process_audio(cmd.trim_start_matches("/audio")).await {
                     println!("{}: {:#}", "Error".bright_red(), e);
                 }
                 continue;

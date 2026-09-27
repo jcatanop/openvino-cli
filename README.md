@@ -15,6 +15,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 - [Búsqueda en internet automática](#búsqueda-en-internet-automática)
 - [Consejo: debatir una idea desde varios roles](#consejo-debatir-una-idea-desde-varios-roles)
 - [Análisis de datos: CSV, Excel y extractos bancarios (OFX)](#análisis-de-datos-csv-excel-y-extractos-bancarios-ofx)
+- [Transcribir audio: /audio](#transcribir-audio-audio)
 - [Skills](#skills)
 - [Agentes](#agentes)
 - [Orquestador de proyectos](#orquestador-de-proyectos)
@@ -38,6 +39,8 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 | `tesseract` y `pdftoppm` (poppler-utils) | Leer PDF escaneados e imágenes con OCR en `/load` | No |
 | `ffmpeg` | `/image` con formatos distintos de PNG y JPEG | No |
 | `pandoc` (y `libreoffice` para PDF) | Exportar a Word, PDF, ODT o HTML con `/export` | No |
+| `uv` | Crear el entorno de Python de `/data setup` (si no está, usa `python3 -m venv`) | No |
+| `git`, `cmake`, compilador de C++ | Compilar whisper.cpp con `/audio setup` | No |
 
 Los agentes necesitan modelos que admitan **herramientas** (tool calling) y la revisión visual un modelo con **visión**. `/set_agents` comprueba ambas cosas por ti.
 
@@ -105,6 +108,8 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/image <ruta> \| <pregunta>` | Pregunta al modelo con visión sobre una imagen |
 | `/data <archivo> \| <pregunta>` | Analiza datos (CSV, Excel, OFX) con un agente que escribe y ejecuta Python |
 | `/data setup` | Instala pandas y matplotlib en un entorno propio para `/data` |
+| `/audio <archivo> \| <instrucción>` | Transcribe un audio con whisper.cpp y trabaja con él |
+| `/audio setup` | Instala whisper.cpp y su modelo |
 | **Agentes** | |
 | `/agents` | Lista los agentes configurados y si su modelo está instalado |
 | `/agent [id] <tarea>` | Encarga una tarea a un agente; sin `id`, usa el primero de `agents.toml` |
@@ -400,7 +405,23 @@ Analista de datos: Total gastado en 2026-01: 1217.84 EUR · 2026-02: 1454.34 EUR
 
 Sin pregunta, hace un análisis general. El agente se configura como los demás, en la sección `id = "datos"` de `agents.toml`.
 
-**Gráficos y análisis avanzados (opcional):** por defecto el analista usa solo la biblioteca estándar de Python (sumas, medias, agrupaciones). Para usar `pandas` y generar gráficos con `matplotlib`, ejecuta `/data setup`: crea un entorno de Python propio del programa en `./.venv-data` (no modifica el Python del sistema) e instala ambos desde PyPI, unos 60-80 MB. Te pide confirmación antes de descargar nada. Los gráficos se guardan en `workspace/data/graficos/`.
+**Gráficos y análisis avanzados (opcional):** por defecto el analista usa solo la biblioteca estándar de Python (sumas, medias, agrupaciones). Para usar `pandas` y generar gráficos con `matplotlib`, ejecuta `/data setup`: crea con `uv` un entorno de Python propio del programa en `./.venv-data` (no modifica el Python del sistema) e instala ambos desde PyPI, unos 60-80 MB. Cuando existe, los comandos de los agentes y los scripts de los skills usan ese entorno al ejecutar `python`. Te pide confirmación antes de descargar nada. Los gráficos se guardan en `workspace/data/graficos/`.
+
+## Transcribir audio: /audio
+
+`/audio <archivo> | <instrucción>` transcribe un audio o vídeo (mp3, m4a, ogg, wav, mp4...) con [whisper.cpp](https://github.com/ggml-org/whisper.cpp), en tu equipo y sin conexión, y le pasa la instrucción al modelo. Es útil, por ejemplo, para grabar una reunión y pedir el acta (el modelo puede usar tu skill de actas).
+
+```
+Tú > /audio ~/Grabaciones/reunion-lunes.m4a | Haz el acta con decisiones, tareas y responsables
+🎙️  Transcribiendo reunion-lunes.m4a con whisper (small)...
+   (140 s, 1046 palabras)
+📝 Transcripción guardada en ./workspace/audio/reunion-lunes.txt y en la biblioteca.
+```
+
+- **Instalación:** `/audio setup` descarga whisper.cpp desde GitHub, lo compila en `./.whisper` y descarga su modelo `small` (466 MB, multilingüe) desde Hugging Face. Pide confirmación antes de descargar. Necesita `git`, `cmake`, un compilador de C++ y `ffmpeg`. En este equipo tardó menos de 2 minutos.
+- **Velocidad:** en CPU transcribe unas 4-5 veces más rápido que la duración del audio (8,4 minutos en 140 segundos; una reunión de 30 minutos, unos 6-8 minutos). Si al mismo tiempo el modelo de Ollama está generando texto, ambos compiten por la CPU y la transcripción puede tardar varias veces más.
+- **Dónde queda:** la transcripción se guarda en `workspace/audio/<nombre>.txt`, en el log y en la **biblioteca**, así que puedes volver a consultarla en otras sesiones. Sin instrucción, muestra el principio de la transcripción.
+- **Calidad:** muy buena en español en general; los nombres propios y términos técnicos poco comunes pueden salir mal escritos. Detecta el idioma automáticamente.
 
 ## Skills
 
@@ -687,6 +708,7 @@ src/
 ├── ocr.rs           # OCR con tesseract para PDF escaneados e imágenes
 ├── export.rs        # /export: Markdown a Word, PDF, ODT o HTML
 ├── data.rs          # /data: lectura de CSV, Excel y OFX, y perfil de las tablas
+├── audio.rs         # /audio: instalación de whisper.cpp y transcripción
 ├── library.rs       # Biblioteca: documentos y páginas guardadas entre sesiones
 ├── web_scraper.rs   # Lectura de páginas web, Wikipedia y búsqueda en DuckDuckGo
 ├── browser.rs       # Firefox sin ventana (WebDriver BiDi) para páginas con JavaScript

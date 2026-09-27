@@ -17,6 +17,7 @@ use crate::council;
 use crate::export;
 use crate::memory;
 use crate::data;
+use crate::audio;
 use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
 use crate::chat_log;
@@ -713,6 +714,72 @@ impl ModelCLI {
         Ok(())
     }
 
+    /// "/audio <archivo> | <instrucción>": transcribe con whisper.cpp; guarda la transcripción en
+    /// workspace/audio y en la biblioteca, y si hay instrucción se la pasa al modelo.
+    /// "/audio setup" instala whisper.cpp y su modelo.
+    pub async fn process_audio(&mut self, argument: &str) -> Result<()> {
+        let argument = argument.trim();
+        if argument == "setup" {
+            if audio::is_installed() {
+                println!("{}", "✅ whisper.cpp y su modelo ya están instalados.".bright_green());
+                return Ok(());
+            }
+            println!("{}", "Se descargará whisper.cpp desde GitHub y se compilará en ./.whisper (unos minutos),".bright_yellow());
+            println!("{}", format!("y se descargará su modelo '{}' desde Hugging Face (466 MB).", audio::MODEL_NAME).bright_yellow());
+            if !ask_yes_no("¿Instalar?") {
+                println!("{}", "No se instaló nada.".bright_black());
+                return Ok(());
+            }
+            let started = std::time::Instant::now();
+            audio::setup().await?;
+            println!("{}", format!("✅ Listo en {} min. Ya puedes usar /audio <archivo>.", started.elapsed().as_secs() / 60).bright_green());
+            self.append_to_log("Sistema", "Instalado whisper.cpp en ./.whisper")?;
+            return Ok(());
+        }
+        let (path_text, instruction) = match argument.split_once('|') {
+            Some((path, instruction)) => (path.trim(), instruction.trim()),
+            None => (argument, ""),
+        };
+        if path_text.is_empty() {
+            anyhow::bail!("Uso: /audio <archivo de audio o vídeo> | <instrucción>   o   /audio setup");
+        }
+        let path = expand_home(path_text);
+        anyhow::ensure!(path.is_file(), "No existe '{}'", path.display());
+        anyhow::ensure!(audio::is_installed(), "whisper.cpp no está instalado. Instálalo con /audio setup");
+
+        println!("{}", format!("🎙️  Transcribiendo {} con whisper ({})...", path.display(), audio::MODEL_NAME).bright_yellow());
+        let started = std::time::Instant::now();
+        let transcript = audio::transcribe(&path, "auto").await?;
+        anyhow::ensure!(!transcript.trim().is_empty(), "No se reconoció ninguna voz en el audio");
+        println!("{}", format!("   ({} s, {} palabras)", started.elapsed().as_secs(), transcript.split_whitespace().count()).bright_black());
+
+        // Guardar la transcripción en workspace/audio y en la biblioteca
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "audio".into());
+        let dir = Path::new(WORKSPACE_DIR).join("audio");
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join(format!("{}.txt", orchestrator::slugify(&stem)));
+        std::fs::write(&file, &transcript)?;
+        let source = file.display().to_string().trim_start_matches("./").to_string();
+        let saved = library::global().upsert(library::EntryKind::Audio, &source, &stem, &transcript, "");
+        if let Err(e) = saved {
+            println!("{}", format!("⚠️  No se pudo guardar en la biblioteca: {:#}", e).bright_yellow());
+        } else {
+            library::ensure_embeddings(&self.client, false).await;
+        }
+        self.append_to_log(&format!("Transcripción de {}", path.display()), &transcript)?;
+        println!("{}", format!("📝 Transcripción guardada en {} y en la biblioteca.", file.display()).bright_green());
+
+        if instruction.is_empty() {
+            let preview: String = transcript.chars().take(600).collect();
+            println!("{}{}", preview, if transcript.chars().count() > 600 { "\n..." } else { "" });
+            println!("{}", format!("   Para trabajar con ella: /audio {} | <instrucción>, o pregúntame sobre la reunión.", path.display()).bright_black());
+            return Ok(());
+        }
+        let prompt = format!("Transcripción del audio '{}':\n\n{}\n\nInstrucción: {}", stem, transcript, instruction);
+        let note = format!("[Transcripción de {} guardada en {} y en la biblioteca] {}", stem, file.display(), instruction);
+        self.send_message_with_history(prompt, Some(note)).await
+    }
+
     /// "/export <archivo.md> [formato]" o "/export last [formato]": convierte a Word (por defecto),
     /// PDF, ODT o HTML. "last" exporta la última respuesta del modelo.
     pub async fn export(&self, argument: &str) -> Result<()> {
@@ -1147,12 +1214,16 @@ impl ModelCLI {
             println!("{}", "Está vacía. Se llena al leer páginas web (/web o read_webpage) y con /load para tus documentos.".bright_black());
             return;
         }
-        for kind in [library::EntryKind::Document, library::EntryKind::Web] {
+        for kind in [library::EntryKind::Document, library::EntryKind::Web, library::EntryKind::Audio] {
             let entries: Vec<_> = library.entries().iter().filter(|e| e.kind == kind).collect();
             if entries.is_empty() {
                 continue;
             }
-            let title = if kind == library::EntryKind::Document { "Documentos" } else { "Páginas web" };
+            let title = match kind {
+                library::EntryKind::Document => "Documentos",
+                library::EntryKind::Web => "Páginas web",
+                library::EntryKind::Audio => "Transcripciones de audio",
+            };
             println!("{}", format!("{} ({}):", title, entries.len()).bright_green());
             for entry in entries {
                 println!("  {}  {}", entry.source.bright_cyan(), format!("{} caracteres · actualizado {}", entry.chars, entry.updated).bright_black());
@@ -1558,6 +1629,8 @@ impl ModelCLI {
         println!("{}  - Preguntar sobre una imagen (foto, captura, gráfico)", "/image <ruta> | <pregunta>".bright_cyan());
         println!("{}  - Analizar datos (CSV, Excel, OFX) con Python", "/data <archivo> | <pregunta>".bright_cyan());
         println!("{}  - Instalar pandas y matplotlib para /data", "/data setup".bright_cyan());
+        println!("{}  - Transcribir un audio y trabajar con él (p. ej. hacer el acta)", "/audio <archivo> | <instrucción>".bright_cyan());
+        println!("{}  - Instalar whisper.cpp para /audio", "/audio setup".bright_cyan());
         println!("{}  - Listar agentes de agents.toml", "/agents".bright_cyan());
         println!("{}  - Encargar una tarea a un agente en ./workspace", "/agent [id] <tarea>".bright_cyan());
         println!("{}  - El orquestador reparte un proyecto nuevo entre los agentes", "/project <descripción>".bright_cyan());
