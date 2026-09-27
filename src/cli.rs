@@ -96,8 +96,8 @@ impl ModelCLI {
         };
         
         if final_message.len() > 500 {
-            println!("{}", format!("📤 Prompt (primeros 500 chars):\n{}", 
-                &final_message[..500]).bright_black());
+            println!("{}", format!("📤 Prompt (primeros 500 chars):\n{}",
+                final_message.chars().take(500).collect::<String>()).bright_black());
         }
 
         self.messages.push(Message {
@@ -157,8 +157,8 @@ impl ModelCLI {
         match self.web_scraper.fetch_url_text(url).await {
             Ok(content) => {
                 let max_len = 200000;
-                let trimmed_content = if content.len() > max_len {
-                    format!("{}... [texto truncado]", &content[..max_len])
+                let trimmed_content = if content.chars().count() > max_len {
+                    format!("{}... [texto truncado]", content.chars().take(max_len).collect::<String>())
                 } else {
                     content
                 };
@@ -265,10 +265,10 @@ impl ModelCLI {
 
         println!("\n{}", "=== RESULTADOS DE BÚSQUEDA ===".bright_green());
         for (i, (chunk, score)) in results.iter().enumerate() {
-            println!("{}. [{}] Relevancia: {:.1}%", 
-                i + 1, 
+            println!("{}. [{}] Puntuación: {:.2}",
+                i + 1,
                 chunk.source.bright_cyan(),
-                score * 100.0
+                score
             );
             println!("   {}", chunk.text.chars().take(300).collect::<String>());
             println!();
@@ -340,8 +340,8 @@ impl ModelCLI {
             let role_name = if msg.role == "user" { "Usuario" } else { self.model.as_str() };
             
             println!("{}", format!("{}. {} {}:", i + 1, role_color, role_name).bright_white());
-            let preview = if msg.content.len() > 100 {
-                format!("{}...", &msg.content[..100])
+            let preview = if msg.content.chars().count() > 100 {
+                format!("{}...", msg.content.chars().take(100).collect::<String>())
             } else {
                 msg.content.clone()
             };

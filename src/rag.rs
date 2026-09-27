@@ -7,6 +7,15 @@ use pdf_extract::extract_text;
 use regex::Regex;
 use colored::*;
 
+/// Limpia el texto extraído de un PDF: convierte espacios no separables en espacios
+/// normales y colapsa los espacios repetidos, conservando los saltos de línea.
+fn normalize_pdf_text(text: &str) -> String {
+    text.lines()
+        .map(|line| line.split(|c: char| c.is_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Debug, Clone)]
 pub struct DocumentChunk {
     pub text: String,
@@ -48,10 +57,14 @@ impl RAGSystem {
             let path = entry.path();
             if path.is_file() {
                 if let Some(ext) = path.extension() {
-                    match ext.to_string_lossy().as_ref() {
-                        "pdf" => self.process_pdf(path)?,
-                        "txt" | "md" | "text" => self.process_text(path)?,
+                    let result = match ext.to_string_lossy().to_lowercase().as_str() {
+                        "pdf" => self.process_pdf(path),
+                        "txt" | "md" | "text" => self.process_text(path),
                         _ => continue,
+                    };
+                    // Un archivo ilegible no debe impedir cargar los demás
+                    if let Err(e) = result {
+                        println!("{} {}: {}", "❌ Error procesando".bright_red(), path.display(), e);
                     }
                 }
             }
@@ -64,7 +77,7 @@ impl RAGSystem {
 
     fn process_pdf(&mut self, path: &Path) -> Result<()> {
         println!("{} {}", "📄 Procesando PDF:".bright_cyan(), path.display());
-        let text = extract_text(path)?;
+        let text = normalize_pdf_text(&extract_text(path)?);
         let chunks = self.split_into_chunks(&text);
         
         for chunk in chunks {
@@ -136,11 +149,11 @@ impl RAGSystem {
     }
 
     fn tokenize(&self, text: &str) -> Vec<String> {
-        // Mejor regex para manejar francés, español e inglés
-        let re = Regex::new(r"[a-zA-ZàâäéèêëïîôöùûüÿñççÁÀÂÄÉÈÊËÏÎÔÖÙÛÜŸÑÇ0-9]+").unwrap();
+        // Cualquier letra o número Unicode: cubre acentos de francés, español, etc.
+        let re = Regex::new(r"[\p{L}\p{N}]+").unwrap();
         re.find_iter(&text.to_lowercase())
             .map(|m| m.as_str().to_string())
-            .filter(|word| word.len() > 2)
+            .filter(|word| word.chars().count() > 2)
             .collect()
     }
 
@@ -152,8 +165,11 @@ impl RAGSystem {
             let terms = self.tokenize(&chunk.text);
             let mut tf = HashMap::new();
             for term in terms {
-                *tf.entry(term.clone()).or_insert(0) += 1;
-                *self.document_frequencies.entry(term).or_insert(0) += 1;
+                *tf.entry(term).or_insert(0) += 1;
+            }
+            // Cada término cuenta una sola vez por fragmento, aunque aparezca varias veces en él
+            for term in tf.keys() {
+                *self.document_frequencies.entry(term.clone()).or_insert(0) += 1;
             }
             self.term_frequencies.push(tf);
         }
@@ -182,8 +198,9 @@ impl RAGSystem {
             // Búsqueda exacta de términos tokenizados
             for term in &query_terms {
                 if let Some(tf) = self.term_frequencies[i].get(term) {
-                    let idf = ((self.total_documents as f64) / 
-                              (1.0 + *self.document_frequencies.get(term).unwrap_or(&1) as f64)).ln();
+                    // IDF suavizado: siempre positivo, incluso si el término aparece en todos los fragmentos
+                    let df = *self.document_frequencies.get(term).unwrap_or(&0) as f64;
+                    let idf = ((1.0 + self.total_documents as f64) / (1.0 + df)).ln() + 1.0;
                     let term_score = (*tf as f64) * idf;
                     score += term_score;
                     
@@ -244,12 +261,11 @@ impl RAGSystem {
         
         let mut context = String::from("=== INFORMACIÓN RELEVANTE DE TUS DOCUMENTOS ===\n\n");
         
-        for (i, (chunk, score)) in results.iter().enumerate() {
+        for (i, (chunk, _score)) in results.iter().enumerate() {
             context.push_str(&format!(
-                "[FUENTE {}: {} (relevancia: {:.1}%)]\n", 
-                i + 1, 
-                chunk.source,
-                score * 100.0
+                "[FUENTE {}: {}]\n",
+                i + 1,
+                chunk.source
             ));
             context.push_str("─────────────────────────────────────────────\n");
             context.push_str(&chunk.text);
@@ -322,5 +338,55 @@ impl RAGSystem {
         println!("   - Prueba con términos que aparecen en el vocabulario arriba");
         println!("   - Usa /search <término> para buscar términos individuales");
         println!("   - Intenta con palabras clave del documento (ej: 'qualité', 'politique')");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rag_with(texts: &[&str]) -> RAGSystem {
+        let dir = std::env::temp_dir().join(format!("rag_test_{}", std::process::id()));
+        let mut rag = RAGSystem::new(dir.to_str().unwrap());
+        for (i, t) in texts.iter().enumerate() {
+            rag.chunks.push(DocumentChunk { text: t.to_string(), source: format!("doc{}", i), page: None });
+        }
+        rag.calculate_document_frequencies();
+        rag
+    }
+
+    #[test]
+    fn finds_term_present_in_single_chunk() {
+        let rag = rag_with(&["Politique de la qualité. La qualité est une priorité pour la qualité."]);
+        assert_eq!(rag.search("qualité", 5).len(), 1);
+    }
+
+    #[test]
+    fn finds_term_present_in_every_chunk() {
+        let rag = rag_with(&["qualité des services", "qualité du produit", "qualité client"]);
+        assert_eq!(rag.search("qualité", 5).len(), 3);
+    }
+
+    #[test]
+    fn rarer_term_scores_higher() {
+        let rag = rag_with(&["qualité audit", "qualité service", "qualité client"]);
+        let results = rag.search("qualité audit", 3);
+        assert_eq!(results[0].0.source, "doc0");
+    }
+
+    #[test]
+    fn normalizes_non_breaking_spaces() {
+        assert_eq!(normalize_pdf_text("Politique\u{a0}de \u{a0} la\u{a0}qualité\u{a0}\n\u{a0}\nFin"), "Politique de la qualité\n\nFin");
+    }
+}
+
+#[cfg(test)]
+mod tokenize_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_spanish_accented_words_whole() {
+        let rag = RAGSystem::new(std::env::temp_dir().to_str().unwrap());
+        assert_eq!(rag.tokenize("¿Cuál es la política de calidad?"), vec!["cuál", "política", "calidad"]);
     }
 }
