@@ -9,6 +9,10 @@ use crate::ollama::{OllamaClient, ChatRequest, Message, ModelInfo};
 use crate::rag::RAGSystem;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
+use crate::agent::{Agent, ConsoleApprover};
+use crate::tools::Workspace;
+
+pub const WORKSPACE_DIR: &str = "./workspace";
 
 pub struct ModelCLI {
     pub client: OllamaClient,
@@ -186,6 +190,20 @@ impl ModelCLI {
         Ok(())
     }
 
+    /// Ejecuta el agente de código con el modelo actual sobre la carpeta ./workspace.
+    pub async fn run_code_agent(&mut self, task: &str) -> Result<()> {
+        let workspace = Workspace::new(WORKSPACE_DIR)?;
+        let agent = Agent::code(&self.model);
+        println!("{}", format!("🤖 {} con {} en {}", agent.name, agent.model, workspace.root().display()).bright_green());
+        println!("{}", "   Te pediré confirmación antes de escribir archivos o ejecutar comandos.".bright_black());
+        self.append_to_log("Usuario (/agente)", task)?;
+
+        let summary = agent.run(&self.client, &workspace, task, &mut ConsoleApprover::new()).await?;
+        println!("\n{} {}", format!("{}:", agent.name).bright_blue(), summary);
+        self.append_to_log(&agent.name, &summary)?;
+        Ok(())
+    }
+
     pub async fn search_wikipedia(&mut self, query: &str) -> Result<()> {
         match self.web_scraper.search_wikipedia(query).await {
             Ok(content) => {
@@ -214,6 +232,7 @@ impl ModelCLI {
         println!("{}  - Leer una página web", "/web <URL>".bright_cyan());
         println!("{}  - Leer web y preguntar", "/web <URL> | <pregunta>".bright_cyan());
         println!("{}  - Buscar en Wikipedia", "/wiki <término>".bright_cyan());
+        println!("{}  - Agente de código en ./workspace", "/agente <tarea>".bright_cyan());
         println!("{}  - Cambiar de modelo", "/switch <modelo>".bright_cyan());
         println!("{}  - Guardar conversación", "/save [nombre]".bright_cyan());
         println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());

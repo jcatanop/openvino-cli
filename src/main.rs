@@ -3,6 +3,8 @@ mod rag;
 mod web_scraper;
 mod persistence;
 mod cli;
+mod tools;
+mod agent;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -209,6 +211,17 @@ async fn main() -> Result<()> {
                     cli.search_wikipedia(query).await?;
                 } else {
                     println!("{}", "Uso: /wiki <término>".bright_yellow());
+                }
+                continue;
+            }
+            cmd if cmd.starts_with("/agente ") => {
+                let task = cmd.trim_start_matches("/agente ").trim();
+                if !task.is_empty() {
+                    if let Err(e) = cli.run_code_agent(task).await {
+                        println!("{}: {}", "Error".bright_red(), e);
+                    }
+                } else {
+                    println!("{}", "Uso: /agente <tarea>".bright_yellow());
                 }
                 continue;
             }

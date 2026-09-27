@@ -19,6 +19,47 @@ pub struct StreamResponse {
     pub message: Option<Message>,
 }
 
+/// Mensaje de una conversación con herramientas (tool calling).
+/// Se mantiene separado de `Message` para no alterar el formato de las conversaciones guardadas.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct AgentMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// En los mensajes con rol "tool": nombre de la herramienta cuyo resultado se devuelve
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+impl AgentMessage {
+    pub fn new(role: &str, content: impl Into<String>) -> Self {
+        Self { role: role.to_string(), content: content.into(), ..Default::default() }
+    }
+
+    pub fn tool_result(tool_name: &str, content: impl Into<String>) -> Self {
+        Self { tool_name: Some(tool_name.to_string()), ..Self::new("tool", content) }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct ToolCall {
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct FunctionCall {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolChatResponse {
+    message: AgentMessage,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
     pub name: String,
@@ -69,6 +110,33 @@ impl OllamaClient {
             .json(request)
             .send()
             .await
+    }
+
+    /// Envía una conversación con herramientas disponibles y devuelve la respuesta completa
+    /// (sin streaming, para poder leer las llamadas a herramientas de una sola vez).
+    pub async fn chat_with_tools(
+        &self,
+        model: &str,
+        messages: &[AgentMessage],
+        tools: &[serde_json::Value],
+    ) -> anyhow::Result<AgentMessage> {
+        let body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "stream": false,
+        });
+        let response = self.client.post(&self.api_url).json(&body).send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            // Ollama explica el motivo en {"error": "..."}, p. ej. si el modelo no soporta herramientas
+            let reason = serde_json::from_str::<serde_json::Value>(&text).ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+                .unwrap_or(text);
+            anyhow::bail!("Ollama respondió {}: {}", status, reason);
+        }
+        Ok(serde_json::from_str::<ToolChatResponse>(&text)?.message)
     }
 
     /// Modelos instalados en Ollama que sirven para chatear (se excluyen los de solo embeddings).
