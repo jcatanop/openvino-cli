@@ -17,7 +17,8 @@ Reglas:
 - Crea entre 2 y 6 tareas. Asigna cada tarea a un único agente de la lista, según su especialidad.
 - Cada tarea debe entenderse por sí sola: indica qué hacer y qué archivos crear, con rutas relativas (p. ej. textos/inicio.md, diseno/logo.svg, index.html).
 - Ordena las tareas para que lo que otras necesitan se haga antes: normalmente textos y diseño van antes que el código que los usa.
-- Cuando una tarea dependa de otra, indica en qué archivos encontrará ese trabajo previo.
+- Cuando una tarea dependa de otra, indica en qué archivos encontrará ese trabajo previo y cómo usarlo
+  (p. ej. 'muestra el logo con <img src=assets/logo.svg>', 'usa las clases y variables de assets/styles.css').
 - Mantén el proyecto pequeño y realizable; no añadas tareas que el usuario no pidió.
 - 'carpeta' es un nombre corto para la carpeta del proyecto, en minúsculas y con guiones (p. ej. landing-recetas).
 - Escribe las tareas en español.";
@@ -156,6 +157,8 @@ fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutco
     };
     format!(
         "Formas parte de un equipo que desarrolla este proyecto:\n{}\n\nPlan del equipo:\n{}\n\nTrabajo ya realizado:\n{}\n\n\
+         Antes de empezar, usa list_files y lee con read_file los archivos del equipo que tu tarea deba usar, \
+         para integrarlos tal como están en lugar de recrearlos.\n\n\
          Tu tarea es la número {} de {}. Haz SOLO esta tarea (las demás las harán otros agentes):\n{}",
         description, plan_text, previous, index + 1, plan.tasks.len(), plan.tasks[index].task
     )
