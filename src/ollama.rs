@@ -61,6 +61,19 @@ pub struct FunctionCall {
 #[derive(Debug, Deserialize)]
 struct ToolChatResponse {
     message: AgentMessage,
+    #[serde(flatten)]
+    stats: ChatStats,
+}
+
+/// Métricas que Ollama devuelve con cada respuesta (duraciones en nanosegundos).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct ChatStats {
+    #[serde(default)]
+    pub load_duration: u64,
+    #[serde(default)]
+    pub eval_count: u64,
+    #[serde(default)]
+    pub eval_duration: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +83,14 @@ pub struct ModelInfo {
     pub size_bytes: u64,
     /// El modelo se ejecuta en un servidor remoto (p. ej. modelos `:cloud` de ollama.com)
     pub is_remote: bool,
+    /// Capacidades que informa Ollama: completion, tools, vision, thinking... (vacío en versiones antiguas)
+    pub capabilities: Vec<String>,
+}
+
+impl ModelInfo {
+    pub fn has(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
 }
 
 /// Extrae los modelos de chat de la respuesta de /api/tags, ordenados por nombre.
@@ -87,6 +108,9 @@ fn parse_chat_models(json: &serde_json::Value) -> Vec<ModelInfo> {
                 parameter_size: m.pointer("/details/parameter_size").and_then(|p| p.as_str()).map(String::from),
                 size_bytes: m.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
                 is_remote: m.get("remote_host").is_some(),
+                capabilities: m.get("capabilities").and_then(|c| c.as_array())
+                    .map(|caps| caps.iter().filter_map(|c| c.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
             }))
             .collect())
         .unwrap_or_default();
@@ -128,6 +152,18 @@ impl OllamaClient {
         think: Option<bool>,
         format: Option<&serde_json::Value>,
     ) -> anyhow::Result<AgentMessage> {
+        Ok(self.chat_with_stats(model, messages, tools, think, format).await?.0)
+    }
+
+    /// Igual que `chat_once`, pero también devuelve las métricas de tiempo de Ollama.
+    pub async fn chat_with_stats(
+        &self,
+        model: &str,
+        messages: &[AgentMessage],
+        tools: &[serde_json::Value],
+        think: Option<bool>,
+        format: Option<&serde_json::Value>,
+    ) -> anyhow::Result<(AgentMessage, ChatStats)> {
         let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
@@ -152,7 +188,17 @@ impl OllamaClient {
                 .unwrap_or(text);
             anyhow::bail!("Ollama respondió {}: {}", status, reason);
         }
-        Ok(serde_json::from_str::<ToolChatResponse>(&text)?.message)
+        let response = serde_json::from_str::<ToolChatResponse>(&text)?;
+        Ok((response.message, response.stats))
+    }
+
+    /// Descarga el modelo de la memoria para liberar RAM antes de cargar otro.
+    pub async fn unload_model(&self, model: &str) {
+        let _ = self.client
+            .post("http://localhost:11434/api/generate")
+            .json(&serde_json::json!({ "model": model, "keep_alive": 0 }))
+            .send()
+            .await;
     }
 
     /// Modelos instalados en Ollama que sirven para chatear (se excluyen los de solo embeddings).

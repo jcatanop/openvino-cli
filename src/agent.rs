@@ -16,7 +16,7 @@ const MAX_STEPS: usize = 25;
 const MAX_REVIEWS_PER_FILE: usize = 2;
 pub const AGENTS_FILE: &str = "./agents.toml";
 /// Configuración por defecto, usada si no existe agents.toml
-const DEFAULT_AGENTS: &str = include_str!("../agents.toml");
+pub(crate) const DEFAULT_AGENTS: &str = include_str!("../agents.toml");
 
 /// Reglas comunes a todos los agentes: cómo trabajar con las herramientas y el workspace.
 const COMMON_RULES: &str = "Trabajas dentro de un workspace local mediante herramientas.
@@ -73,7 +73,7 @@ pub fn load_config(path: &Path) -> Result<AgentsConfig> {
     parse_config(&content).with_context(|| format!("Error en {}", path.display()))
 }
 
-fn parse_config(content: &str) -> Result<AgentsConfig> {
+pub(crate) fn parse_config(content: &str) -> Result<AgentsConfig> {
     let config = toml::from_str::<AgentsConfig>(content)?;
     let agents = &config.agents;
     if agents.is_empty() {
@@ -195,7 +195,7 @@ fn review_limit_reached(reviews: &mut HashMap<String, usize>, tool: &str, args: 
 
 /// Algunos modelos (p. ej. qwen2.5-coder) escriben la llamada a la herramienta como JSON
 /// en el texto en lugar de usar `tool_calls`. Reconoce ese formato, con o sin ```json o <tool_call>.
-fn parse_text_tool_calls(content: &str) -> Vec<ToolCall> {
+pub(crate) fn parse_text_tool_calls(content: &str) -> Vec<ToolCall> {
     let mut text = content.trim();
     for (start, end) in [("```json", "```"), ("```", "```"), ("<tool_call>", "</tool_call>")] {
         if let Some(inner) = text.strip_prefix(start).and_then(|t| t.strip_suffix(end)) {

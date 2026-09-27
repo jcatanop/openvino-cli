@@ -115,7 +115,7 @@ fn slugify(text: &str) -> String {
 }
 
 /// Pide al modelo del orquestador que divida el proyecto en tareas para los agentes.
-pub async fn plan(client: &OllamaClient, config: &AgentsConfig, model: &str, description: &str) -> Result<Plan> {
+pub async fn plan(client: &OllamaClient, config: &AgentsConfig, model: &str, think: Option<bool>, description: &str) -> Result<Plan> {
     let team: String = config.agents.iter()
         .map(|a| format!("- {}: {}. {}", a.id, a.name, a.description))
         .collect::<Vec<_>>()
@@ -125,7 +125,7 @@ pub async fn plan(client: &OllamaClient, config: &AgentsConfig, model: &str, des
         AgentMessage::new("user", format!("Agentes disponibles:\n{}\n\nProyecto:\n{}", team, description)),
     ];
     let schema = plan_schema(&config.agents);
-    let reply = client.chat_once(model, &messages, &[], config.orchestrator.think, Some(&schema)).await?;
+    let reply = client.chat_once(model, &messages, &[], think, Some(&schema)).await?;
     parse_plan(&reply.content, &config.agents)
 }
 

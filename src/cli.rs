@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use colored::*;
@@ -9,9 +9,10 @@ use crate::ollama::{OllamaClient, ChatRequest, Message, ModelInfo};
 use crate::rag::RAGSystem;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
-use crate::agent::{Agent, AgentsConfig, load_config, split_agent_task, ConsoleApprover, AGENTS_FILE};
+use crate::agent::{Agent, AgentsConfig, load_config, parse_config, DEFAULT_AGENTS, split_agent_task, ConsoleApprover, AGENTS_FILE};
 use crate::tools::{Workspace, REVIEW_TOOL};
 use crate::orchestrator;
+use crate::benchmark;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
 
@@ -222,7 +223,7 @@ impl ModelCLI {
 
         println!("{}", format!("🧭 Planificando el proyecto con {}...", planner_model).bright_yellow());
         let started = std::time::Instant::now();
-        let plan = orchestrator::plan(&self.client, &config, &planner_model, description).await?;
+        let plan = orchestrator::plan(&self.client, &config, &planner_model, config.orchestrator.think, description).await?;
         println!("{}", format!("   ({} s)", started.elapsed().as_secs()).bright_black());
         orchestrator::print_plan(&plan, &config.agents);
 
@@ -285,6 +286,116 @@ impl ModelCLI {
         Ok(())
     }
 
+    /// "/calibrar": prueba los modelos locales, recomienda uno por rol, deja elegir y
+    /// actualiza agents.toml.
+    pub async fn calibrate_models(&mut self) -> Result<()> {
+        let config = load_config(Path::new(AGENTS_FILE))?;
+        let ram = benchmark::total_ram_bytes();
+        let mut candidates = Vec::new();
+        println!("\n{}", "=== CALIBRACIÓN DE MODELOS ===".bright_yellow());
+        for model in self.client.get_available_models().await {
+            match benchmark::skip_reason(&model, ram) {
+                Some(reason) => println!("{}", format!("   ➖ {} (se omite: {})", model.name, reason).bright_black()),
+                None => candidates.push(model),
+            }
+        }
+        if candidates.is_empty() {
+            anyhow::bail!("No hay modelos locales que se puedan evaluar");
+        }
+        for (i, model) in candidates.iter().enumerate() {
+            println!("{}", format_model_line(i + 1, model).bright_cyan());
+        }
+        println!("{}", "Cada modelo tarda de 2 a 10 minutos en CPU: 6 pruebas (herramientas, código, textos, diseño, planificación y visión).".bright_black());
+        let selected = loop {
+            print!("{}", "Modelos a evaluar (Enter = todos, o números separados por comas): ".bright_green());
+            io::stdout().flush()?;
+            let mut input = String::new();
+            io::stdin().read_line(&mut input)?;
+            match parse_index_list(&input, candidates.len()) {
+                Ok(indexes) => break indexes,
+                Err(e) => println!("{} {}", "❌".bright_red(), e),
+            }
+        };
+
+        let started = std::time::Instant::now();
+        let mut reports = Vec::new();
+        for (n, &i) in selected.iter().enumerate() {
+            let model = &candidates[i];
+            println!("\n{}", format!("▶ [{}/{}] {}", n + 1, selected.len(), model.name).bright_green().bold());
+            reports.push(benchmark::evaluate_model(&self.client, model, &config).await);
+        }
+        print_benchmark_summary(&reports);
+        println!("{}", format!("Tiempo total: {} min", started.elapsed().as_secs() / 60).bright_black());
+
+        let mut assignments = Vec::new();
+        for role in benchmark::roles(&config) {
+            let (ranked, fit_count) = benchmark::rank_for_role(&role, &reports);
+            println!("\n{}", role.label.bright_yellow());
+            println!("   Actual: {}", role.current_model.as_deref().unwrap_or("modelo del chat").bright_white());
+            let required: Vec<&str> = role.required.iter().map(|s| s.label()).collect();
+            println!("   {}", format!("Debe superar: {}", required.join(" + ")).bright_black());
+            for (i, report) in ranked.iter().enumerate() {
+                let marks: String = role.required.iter()
+                    .map(|s| format!("{} {}", match report.passed(*s) { Some(true) => "✅", Some(false) => "❌", None => "➖" }, s.label()))
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                let speed = report.tokens_per_second.map_or("? tok/s".to_string(), |t| format!("{:.1} tok/s", t));
+                let tag = if i == 0 && fit_count > 0 { "  ← recomendado".bright_green().to_string() } else { String::new() };
+                println!("   {}. {:<26} {}  {}{}", i + 1, report.model.name, marks, speed.bright_black(), tag);
+            }
+            let default_hint = if fit_count > 0 { "Enter = recomendado" } else { "Enter = mantener el actual (ninguno supera las pruebas)" };
+            let choice = loop {
+                print!("{}", format!("   Elige 1-{} ({}, k = mantener el actual): ", ranked.len(), default_hint).bright_green());
+                io::stdout().flush()?;
+                let mut input = String::new();
+                io::stdin().read_line(&mut input)?;
+                match parse_role_choice(&input, ranked.len(), fit_count > 0) {
+                    Some(choice) => break choice,
+                    None => println!("{}", "   ❌ Opción no válida.".bright_red()),
+                }
+            };
+            if let Some(i) = choice {
+                let report = ranked[i];
+                if role.current_model.as_deref() != Some(report.model.name.as_str()) {
+                    assignments.push(benchmark::Assignment { key: role.key.clone(), model: report.model.name.clone(), think: report.think });
+                }
+                println!("{}", format!("   → {}", report.model.name).bright_cyan());
+            } else {
+                println!("{}", "   → se mantiene el actual".bright_black());
+            }
+        }
+
+        if assignments.is_empty() {
+            println!("\n{}", "No hay cambios que guardar.".bright_yellow());
+            return Ok(());
+        }
+        println!("\n{}", "Cambios:".bright_yellow());
+        for a in &assignments {
+            let who = match &a.key {
+                benchmark::RoleKey::Orchestrator => "orquestador".to_string(),
+                benchmark::RoleKey::Vision => "revisor visual".to_string(),
+                benchmark::RoleKey::Agent(id) => format!("agente {}", id),
+            };
+            let think = a.think.map_or(String::new(), |t| format!(" (think = {})", t));
+            println!("   {} → {}{}", who, a.model.bright_cyan(), think);
+        }
+        if !ask_yes_no(&format!("¿Guardar estos cambios en {}?", AGENTS_FILE)) {
+            println!("{}", "No se guardó nada.".bright_yellow());
+            return Ok(());
+        }
+        let path = Path::new(AGENTS_FILE);
+        let content = if path.exists() { std::fs::read_to_string(path)? } else { DEFAULT_AGENTS.to_string() };
+        let updated = benchmark::apply_assignments(&content, &assignments)?;
+        parse_config(&updated).context("La configuración resultante no es válida; no se guardó")?;
+        if path.exists() {
+            std::fs::copy(path, format!("{}.bak", AGENTS_FILE))?;
+            println!("{}", format!("   Copia de seguridad: {}.bak", AGENTS_FILE).bright_black());
+        }
+        std::fs::write(path, updated)?;
+        println!("{}", format!("✅ {} actualizado.", AGENTS_FILE).bright_green());
+        Ok(())
+    }
+
     /// Muestra los agentes de agents.toml y si su modelo está instalado.
     pub async fn list_agents(&self) -> Result<()> {
         let agents = load_config(Path::new(AGENTS_FILE))?.agents;
@@ -337,6 +448,7 @@ impl ModelCLI {
         println!("{}  - Listar agentes de agents.toml", "/agentes".bright_cyan());
         println!("{}  - Encargar una tarea a un agente en ./workspace", "/agente [id] <tarea>".bright_cyan());
         println!("{}  - El orquestador reparte un proyecto entre los agentes", "/proyecto <descripción>".bright_cyan());
+        println!("{}  - Probar los modelos locales y asignarlos a cada rol", "/calibrar".bright_cyan());
         println!("{}  - Cambiar de modelo", "/switch <modelo>".bright_cyan());
         println!("{}  - Guardar conversación", "/save [nombre]".bright_cyan());
         println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());
@@ -505,6 +617,49 @@ impl ModelCLI {
     }
 }
 
+fn print_benchmark_summary(reports: &[benchmark::ModelReport]) {
+    println!("\n{}", "=== RESULTADOS ===".bright_yellow());
+    let header: Vec<String> = benchmark::Skill::ALL.iter().map(|s| format!("{:<6}", s.label().chars().take(6).collect::<String>())).collect();
+    println!("{:<26} {}  {:>9}  {:>6}", "Modelo", header.join(" "), "Velocidad", "Carga");
+    for report in reports {
+        let marks: Vec<String> = benchmark::Skill::ALL.iter()
+            .map(|s| format!("{:<6}", match report.passed(*s) { Some(true) => "✅", Some(false) => "❌", None => "➖" }))
+            .collect();
+        let speed = report.tokens_per_second.map_or("?".to_string(), |t| format!("{:.1} t/s", t));
+        println!("{:<26} {}  {:>9}  {:>5.0}s", report.model.name, marks.join(" "), speed, report.load_seconds);
+    }
+    println!("{}", "✅ superada  ❌ fallida  ➖ no aplicable".bright_black());
+}
+
+/// "1, 3" → [0, 2]. Vacío = todos.
+fn parse_index_list(input: &str, count: usize) -> Result<Vec<usize>> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok((0..count).collect());
+    }
+    let mut indexes = Vec::new();
+    for part in input.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let n: usize = part.parse().map_err(|_| anyhow::anyhow!("'{}' no es un número", part))?;
+        if n == 0 || n > count {
+            anyhow::bail!("{} está fuera del rango 1-{}", n, count);
+        }
+        if !indexes.contains(&(n - 1)) {
+            indexes.push(n - 1);
+        }
+    }
+    Ok(indexes)
+}
+
+/// Elección de modelo para un rol: Some(Some(i)) = el modelo i, Some(None) = mantener el actual,
+/// None = entrada inválida. Enter elige el recomendado (el primero) si lo hay.
+fn parse_role_choice(input: &str, count: usize, has_recommended: bool) -> Option<Option<usize>> {
+    match input.trim().to_lowercase().as_str() {
+        "" => Some(has_recommended.then_some(0)),
+        "k" => Some(None),
+        n => n.parse::<usize>().ok().filter(|n| (1..=count).contains(n)).map(|n| Some(n - 1)),
+    }
+}
+
 fn ask_yes_no(question: &str) -> bool {
     loop {
         print!("{} ", format!("{} [s/n]:", question).bright_green());
@@ -643,8 +798,25 @@ mod tests {
 
     fn models() -> Vec<ModelInfo> {
         ["gemma4:12b", "llama3.1:8b"].iter()
-            .map(|n| ModelInfo { name: n.to_string(), parameter_size: None, size_bytes: 0, is_remote: false })
+            .map(|n| ModelInfo { name: n.to_string(), parameter_size: None, size_bytes: 0, is_remote: false, capabilities: vec![] })
             .collect()
+    }
+
+    #[test]
+    fn parses_index_lists() {
+        assert_eq!(parse_index_list("", 3).unwrap(), vec![0, 1, 2]);
+        assert_eq!(parse_index_list(" 3, 1 ,3", 3).unwrap(), vec![2, 0]);
+        assert!(parse_index_list("4", 3).is_err());
+        assert!(parse_index_list("a", 3).is_err());
+    }
+
+    #[test]
+    fn parses_role_choices() {
+        assert_eq!(parse_role_choice("\n", 3, true), Some(Some(0)));
+        assert_eq!(parse_role_choice("", 3, false), Some(None));
+        assert_eq!(parse_role_choice("K", 3, true), Some(None));
+        assert_eq!(parse_role_choice("2", 3, true), Some(Some(1)));
+        assert_eq!(parse_role_choice("4", 3, true), None);
     }
 
     #[test]

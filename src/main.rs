@@ -7,6 +7,7 @@ mod tools;
 mod agent;
 mod orchestrator;
 mod vision;
+mod benchmark;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -224,6 +225,12 @@ async fn main() -> Result<()> {
                     }
                 } else {
                     println!("{}", "Uso: /proyecto <descripción del proyecto>".bright_yellow());
+                }
+                continue;
+            }
+            "/calibrar" => {
+                if let Err(e) = cli.calibrate_models().await {
+                    println!("{}: {:#}", "Error".bright_red(), e);
                 }
                 continue;
             }
