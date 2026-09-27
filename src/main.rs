@@ -253,6 +253,28 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
+            "/library" => {
+                cli.show_library();
+                continue;
+            }
+            cmd if cmd.starts_with("/library remove") => {
+                let source = cmd.trim_start_matches("/library remove").trim();
+                if source.is_empty() {
+                    println!("{}", "Uso: /library remove <url o ruta>".bright_yellow());
+                } else if let Err(e) = cli.remove_from_library(source) {
+                    println!("{}: {:#}", "Error".bright_red(), e);
+                }
+                continue;
+            }
+            cmd if cmd == "/refresh" || cmd.starts_with("/refresh ") => {
+                let url = cmd.trim_start_matches("/refresh").trim();
+                if url.is_empty() {
+                    println!("{}", "Uso: /refresh <url>".bright_yellow());
+                } else if let Err(e) = cli.refresh_page(url).await {
+                    println!("{}: {:#}", "Error".bright_red(), e);
+                }
+                continue;
+            }
             "/agents" => {
                 if let Err(e) = cli.list_agents().await {
                     println!("{}: {:#}", "Error".bright_red(), e);

@@ -10,7 +10,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 - [Instalación y ejecución](#instalación-y-ejecución)
 - [Comandos](#comandos)
 - [Chat e historial](#chat-e-historial)
-- [Documentos propios (RAG)](#documentos-propios-rag)
+- [Biblioteca: tus documentos y la documentación web (RAG)](#biblioteca-tus-documentos-y-la-documentación-web-rag)
 - [Web y Wikipedia](#web-y-wikipedia)
 - [Búsqueda en internet automática](#búsqueda-en-internet-automática)
 - [Agentes](#agentes)
@@ -72,10 +72,13 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/save [nombre]` | Guarda la conversación (si no das nombre, lo pregunta; Enter lo genera automáticamente) |
 | `/context [nombre]` | Carga una conversación guardada para continuarla |
 | `/history` | Lista las conversaciones guardadas |
-| **Documentos (RAG)** | |
-| `/load` | Carga los documentos de `./doc_input` |
-| `/search <término>` | Busca en los documentos cargados (para depurar) |
-| `/debug` | Diagnóstico del RAG: fuentes, vocabulario y fragmentos |
+| **Biblioteca (RAG)** | |
+| `/load` | Añade a la biblioteca los documentos nuevos o modificados de `./doc_input` |
+| `/library` | Muestra los documentos y páginas guardados en la biblioteca |
+| `/library remove <url o ruta>` | Quita una entrada de la biblioteca |
+| `/refresh <url>` | Vuelve a descargar una página guardada |
+| `/search <término>` | Busca en la biblioteca (para depurar) |
+| `/debug` | Diagnóstico del índice: fuentes, vocabulario y fragmentos |
 | **Web** | |
 | `/web <URL>` | Lee una página web y la resume |
 | `/web <URL> \| <pregunta>` | Lee una página web y responde la pregunta con su contenido |
@@ -101,19 +104,44 @@ Si escribes un comando que no existe (por ejemplo, con una errata), el programa 
 - **Log de la sesión:** cada sesión se registra en `chat_logs/conversacion_<fecha>.txt`. Además de los mensajes, guarda el texto completo de las páginas leídas (con `/web` o cuando el modelo o un agente usan `read_webpage`, hasta 200.000 caracteres por página) y los resultados de las búsquedas, para que puedas reutilizar ese contenido sin volver a descargarlo.
 - **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios. La carpeta se crea la primera vez que se guarda algo.
 
-## Documentos propios (RAG)
+## Biblioteca: tus documentos y la documentación web (RAG)
 
-1. Copia tus documentos en la carpeta `doc_input/`. Formatos admitidos: `.pdf`, `.md`, `.txt` y `.text`. Si la carpeta no existe, `/load` la crea y te avisa.
-2. Ejecuta `/load`. Verás cuántos fragmentos se cargaron.
-3. Pregunta con normalidad. Antes de cada mensaje, el programa busca los fragmentos más relevantes y se los pasa al modelo como contexto.
+La **biblioteca** (`library/`) guarda el texto de tus documentos y de todas las páginas web que se leen, y está disponible en todas las sesiones. Así, si le pides al modelo que busque la documentación de un framework, la próxima vez que abras el programa la seguirá teniendo, sin volver a descargarla.
 
-`/search <término>` muestra qué fragmentos encuentra una búsqueda, y `/debug` muestra qué se cargó. Son útiles cuando una pregunta no encuentra lo que esperabas.
+**Qué entra en la biblioteca:**
 
-La búsqueda compara **palabras**, no significados (TF-IDF). Por eso funciona mejor si preguntas con términos que aparecen en el documento y en su mismo idioma: una pregunta en español sobre un documento en francés encontrará pocos resultados.
+- **Tus documentos:** copia tus archivos (`.pdf`, `.md`, `.txt`, `.text`) en `doc_input/` y ejecuta `/load`. Solo se procesan los nuevos o modificados; si borras un archivo de `doc_input/`, el siguiente `/load` lo quita de la biblioteca. Si `doc_input/` no existe, `/load` la crea y te avisa.
+- **Páginas web:** toda página leída con `/web` o con la herramienta `read_webpage` (en el chat o por un agente) se guarda automáticamente.
+
+**Cómo la usa el modelo:**
+
+- Al empezar, el modelo recibe el **índice** de la biblioteca (qué documentos y páginas hay), no su contenido.
+- Cuando la pregunta puede estar relacionada, consulta la biblioteca con la herramienta `search_library`, que devuelve solo los fragmentos relevantes (de unos 1.500 caracteres) con su origen:
+  ```
+  📚 Buscando en la biblioteca: tokio select branches
+     ↳ https://tokio.rs/tokio/tutorial/select
+  ```
+- Si lee una página que ya está en la biblioteca, usa la copia guardada **sin conectarse a internet**. Solo la descarga de nuevo si le pides explícitamente información actualizada, o si usas `/refresh <url>`.
+- Con modelos que no admiten herramientas, el programa busca en la biblioteca antes de cada mensaje y añade los fragmentos encontrados, como hacía el RAG hasta ahora.
+
+**Comandos:**
+
+| Comando | Qué hace |
+|---|---|
+| `/load` | Añade a la biblioteca los documentos nuevos o modificados de `doc_input/` |
+| `/library` | Muestra los documentos y páginas guardados, con su tamaño y fecha |
+| `/refresh <url>` | Vuelve a descargar una página y actualiza su copia |
+| `/library remove <url o ruta>` | Quita una página o un documento de la biblioteca |
+| `/search <término>` | Muestra qué fragmentos encuentra una búsqueda (útil para depurar) |
+| `/debug` | Diagnóstico del índice: fuentes, vocabulario y fragmentos |
+
+La búsqueda compara **palabras**, no significados (TF-IDF). Por eso funciona mejor con términos que aparecen en el documento y en su mismo idioma: una pregunta en español sobre un documento en francés encontrará pocos resultados. Para documentación técnica suele funcionar bien, porque los nombres de funciones y términos coinciden.
+
+Para empezar de cero, borra la carpeta `library/`.
 
 ## Web y Wikipedia
 
-- `/web https://ejemplo.com` descarga la página, extrae su texto y pide al modelo un resumen.
+- `/web https://ejemplo.com` descarga la página, extrae su texto y pide al modelo un resumen. La página queda guardada en la biblioteca; si ya estaba, se usa la copia guardada (para actualizarla: `/refresh <url>`).
 - `/web https://ejemplo.com | ¿Qué dice sobre los precios?` responde la pregunta usando solo el contenido de la página.
 - `/wiki inteligencia artificial` busca el artículo en Wikipedia en español y responde con su resumen.
 
@@ -199,9 +227,9 @@ Agentes incluidos por defecto:
 
 | id | Rol | Herramientas |
 |---|---|---|
-| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `web_search`, `read_webpage` |
-| `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage` |
-| `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual` |
+| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `web_search`, `read_webpage`, `search_library` |
+| `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage`, `search_library` |
+| `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual`, `search_library` |
 
 Herramientas disponibles:
 
@@ -213,7 +241,8 @@ Herramientas disponibles:
 | `run_command` | Ejecuta un comando de shell en el workspace, con un límite de 5 minutos **(pide confirmación)** |
 | `review_visual` | Convierte un `.svg` o `.html` en imagen y un modelo con visión la revisa; el agente recibe sus observaciones y corrige. Máximo 2 revisiones por archivo |
 | `web_search` | Busca en internet (DuckDuckGo) y devuelve títulos, URLs y resúmenes |
-| `read_webpage` | Lee el texto de una página web pública |
+| `read_webpage` | Lee el texto de una página web pública; si ya está en la biblioteca usa la copia guardada |
+| `search_library` | Busca fragmentos en la biblioteca local (tus documentos y las páginas guardadas) |
 
 Ejemplos:
 
@@ -365,7 +394,8 @@ src/
 ├── main.rs          # Bucle principal y despacho de comandos
 ├── cli.rs           # Sesión de chat, selección de modelo y comandos de agentes
 ├── ollama.rs        # Cliente de la API de Ollama (chat, herramientas, métricas)
-├── rag.rs           # Carga de documentos y búsqueda TF-IDF
+├── rag.rs           # Extracción de texto de documentos y búsqueda TF-IDF
+├── library.rs       # Biblioteca: documentos y páginas guardadas entre sesiones
 ├── web_scraper.rs   # Lectura de páginas web, Wikipedia y búsqueda en DuckDuckGo
 ├── browser.rs       # Firefox sin ventana (WebDriver BiDi) para páginas con JavaScript
 ├── persistence.rs   # Guardado y carga de conversaciones
@@ -376,7 +406,8 @@ src/
 ├── orchestrator.rs  # Planificación y ejecución de /project
 └── benchmark.rs     # Pruebas y recomendaciones de /set_agents
 agents.toml          # Configuración de agentes
-doc_input/           # Tus documentos para el RAG (se crea con /load)
+doc_input/           # Tus documentos para la biblioteca (se crea con /load)
+library/             # Biblioteca: texto de documentos y páginas web (se crea al guardar)
 workspace/           # Archivos creados por los agentes (se crea al usarlos)
 chat_logs/           # Logs de cada sesión
 conversaciones/      # Conversaciones guardadas (se crea al guardar)
@@ -388,7 +419,7 @@ Para ejecutar los tests: `cargo test`.
 
 - **Proyectos grandes:** al continuar un proyecto, el orquestador ve solo el inicio de cada archivo (unos 12.000 caracteres en total), así que en proyectos con muchos archivos puede no ver todo el contexto.
 - **Calidad con modelos pequeños:** en CPU conviene usar modelos pequeños, que a veces ignoran instrucciones o producen diseños sencillos. La revisión visual ayuda, pero no lo resuelve del todo.
-- **RAG por palabras:** la búsqueda no entiende sinónimos ni otros idiomas.
+- **Biblioteca por palabras:** la búsqueda no entiende sinónimos ni otros idiomas. Los PDF escaneados (solo imagen) no se pueden leer.
 - **Páginas con JavaScript:** se leen con Firefox si está instalado; sin Firefox, esas páginas devuelven poco o ningún texto. Las páginas que requieren iniciar sesión o resolver un captcha no se pueden leer.
 - **Búsqueda web:** depende de que DuckDuckGo no bloquee las consultas; con muchas búsquedas seguidas puede bloquearlas durante un rato. Configurar Brave Search como alternativa evita quedarse sin búsqueda.
 - **Ejecución secuencial:** los agentes trabajan uno tras otro, no en paralelo.

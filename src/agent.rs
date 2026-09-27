@@ -8,7 +8,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::ollama::{AgentMessage, FunctionCall, OllamaClient, ToolCall};
-use crate::tools::{self, Approver, Workspace, REVIEW_TOOL, WEB_SEARCH_TOOL};
+use crate::tools::{self, Approver, Workspace, REVIEW_TOOL, SEARCH_LIBRARY_TOOL, WEB_SEARCH_TOOL};
+use crate::library;
 use crate::web_scraper::{execute_web_tool, is_web_tool, WebScraper};
 use crate::vision::{self, VisionConfig};
 use crate::chat_log;
@@ -144,6 +145,12 @@ impl Agent {
             prompt.push('\n');
             prompt.push_str(WEB_RULES);
         }
+        if self.tools.iter().any(|t| t == SEARCH_LIBRARY_TOOL) {
+            if let Some(section) = library::global().prompt_section() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&section);
+            }
+        }
         prompt
     }
 
@@ -200,6 +207,8 @@ impl Agent {
                         let _ = chat_log::append(path, &format!("{} · {}", self.name, out.log_title), &out.log_content);
                     }
                     out.for_model
+                } else if name == SEARCH_LIBRARY_TOOL {
+                    library::execute_search_tool(&arguments).0
                 } else if name == REVIEW_TOOL {
                     let started = Instant::now();
                     let feedback = vision::review(client, vision_config, workspace, &arguments).await;

@@ -63,46 +63,52 @@ impl RAGSystem {
         self.calculate_document_frequencies();
     }
 
+    /// Divide el texto en fragmentos de hasta CHUNK_CHARS caracteres, respetando los párrafos
+    /// cuando los hay. Los párrafos demasiado largos (el texto de una página web suele venir
+    /// sin saltos de línea) se cortan por palabras, con algo de solapamiento entre fragmentos.
     fn split_into_chunks(&self, text: &str) -> Vec<String> {
-        let mut chunks = Vec::new();
-        let chunk_size = 1500;
-        let overlap = 300;
-        
-        let paragraphs: Vec<&str> = text.split("\n\n").collect();
-        let mut current_chunk = String::new();
-        
-        for para in paragraphs {
-            if current_chunk.len() + para.len() > chunk_size && !current_chunk.is_empty() {
-                chunks.push(current_chunk.clone());
-                let words: Vec<&str> = current_chunk.split_whitespace().collect();
-                let last_part = words[words.len().saturating_sub(overlap/10)..].join(" ");
-                current_chunk = last_part;
-                current_chunk.push_str("\n\n");
+        const CHUNK_CHARS: usize = 1500;
+        const OVERLAP_WORDS: usize = 30;
+
+        // Piezas de como máximo CHUNK_CHARS: párrafos cortos tal cual, párrafos largos troceados
+        let mut pieces: Vec<String> = Vec::new();
+        for paragraph in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+            if paragraph.chars().count() <= CHUNK_CHARS {
+                pieces.push(paragraph.to_string());
+                continue;
             }
-            current_chunk.push_str(para);
-            current_chunk.push_str("\n\n");
-        }
-        
-        if !current_chunk.is_empty() {
-            chunks.push(current_chunk);
-        }
-        
-        if chunks.is_empty() {
-            let words: Vec<&str> = text.split_whitespace().collect();
-            if words.is_empty() {
-                return chunks;
-            }
-            
+            let words: Vec<&str> = paragraph.split_whitespace().collect();
             let mut start = 0;
             while start < words.len() {
-                let end = (start + chunk_size).min(words.len());
-                let chunk = words[start..end].join(" ");
-                chunks.push(chunk);
-                if end == words.len() { break; }
-                start += chunk_size - overlap;
+                let mut end = start;
+                let mut length = 0;
+                while end < words.len() && (end == start || length + words[end].chars().count() + 1 <= CHUNK_CHARS) {
+                    length += words[end].chars().count() + 1;
+                    end += 1;
+                }
+                pieces.push(words[start..end].join(" "));
+                if end == words.len() {
+                    break;
+                }
+                start = end.saturating_sub(OVERLAP_WORDS).max(start + 1);
             }
         }
-        
+
+        // Agrupar piezas consecutivas mientras quepan en un fragmento
+        let mut chunks: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for piece in pieces {
+            if !current.is_empty() && current.chars().count() + piece.chars().count() + 2 > CHUNK_CHARS {
+                chunks.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push_str("\n\n");
+            }
+            current.push_str(&piece);
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
         chunks
     }
 
@@ -338,6 +344,28 @@ mod tests {
         assert_eq!(extract_document_text(&dir.join("a.md")).unwrap().unwrap(), "# Hola");
         assert!(extract_document_text(&dir.join("b.png")).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_long_text_without_paragraphs() {
+        // Texto de página web: sin saltos de línea
+        let text = (0..3000).map(|i| format!("palabra{}", i)).collect::<Vec<_>>().join(" ");
+        let rag = RAGSystem::new();
+        let chunks = rag.split_into_chunks(&text);
+        assert!(chunks.len() > 10, "{} fragmentos", chunks.len());
+        assert!(chunks.iter().all(|c| c.chars().count() <= 1500));
+        assert!(chunks[0].starts_with("palabra0 ") && chunks.last().unwrap().ends_with("palabra2999"));
+        // Solapamiento: el principio de cada fragmento repite el final del anterior
+        let last_word_of_first = chunks[0].split_whitespace().last().unwrap();
+        assert!(chunks[1].contains(last_word_of_first));
+    }
+
+    #[test]
+    fn keeps_short_paragraphs_together() {
+        let rag = RAGSystem::new();
+        let chunks = rag.split_into_chunks("Primer párrafo.\n\nSegundo párrafo.\n\n\n\nTercero.");
+        assert_eq!(chunks, vec!["Primer párrafo.\n\nSegundo párrafo.\n\nTercero."]);
+        assert!(rag.split_into_chunks("   ").is_empty());
     }
 
     #[test]

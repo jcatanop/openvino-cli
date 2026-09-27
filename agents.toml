@@ -9,7 +9,8 @@
 #                 rápido en CPU. Si se omite, se usa el comportamiento del modelo.
 #   tools       - herramientas permitidas: list_files, read_file, write_file, run_command,
 #                 review_visual (un modelo con visión revisa un .svg, .html o imagen),
-#                 web_search y read_webpage (buscar en internet y leer páginas)
+#                 web_search y read_webpage (buscar en internet y leer páginas),
+#                 search_library (buscar en la biblioteca local: documentos y páginas guardadas)
 #   prompt      - instrucciones del rol. Las reglas de uso de herramientas y del workspace
 #                 se añaden automáticamente, no hace falta repetirlas aquí.
 #
@@ -47,7 +48,7 @@ name = "Agente de código"
 description = "Programa: crea y modifica código, lo compila y lo prueba ejecutando comandos."
 model = "batiai/gemma4-e4b:q4"
 think = false
-tools = ["list_files", "read_file", "write_file", "run_command", "review_visual", "web_search", "read_webpage"]
+tools = ["list_files", "read_file", "write_file", "run_command", "review_visual", "web_search", "read_webpage", "search_library"]
 prompt = """
 Eres un desarrollador de software experto.
 - Escribe código claro, funcional y bien organizado.
@@ -62,7 +63,7 @@ name = "Agente de textos"
 description = "Redacta contenidos: textos de páginas web, títulos, descripciones, documentación y marketing."
 model = "batiai/gemma4-e4b:q4"
 think = false
-tools = ["list_files", "read_file", "write_file", "web_search", "read_webpage"]
+tools = ["list_files", "read_file", "write_file", "web_search", "read_webpage", "search_library"]
 prompt = """
 Eres un redactor profesional y experto en contenidos.
 - Escribes textos claros, con buena ortografía y adaptados al público objetivo: títulos, descripciones, textos para páginas web, documentación y mensajes de marketing.
@@ -76,7 +77,7 @@ name = "Agente de diseño"
 description = "Diseño gráfico como código: logotipos e iconos SVG, paletas de colores, tipografía y estilos CSS."
 model = "batiai/gemma4-e4b:q4"
 think = false
-tools = ["list_files", "read_file", "write_file", "review_visual"]
+tools = ["list_files", "read_file", "write_file", "review_visual", "search_library"]
 prompt = """
 Eres un diseñador gráfico y de interfaces. No puedes generar imágenes rasterizadas: diseñas mediante código.
 - Crea logotipos e iconos como archivos SVG válidos (con viewBox y sin dependencias externas).

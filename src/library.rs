@@ -18,6 +18,14 @@ use walkdir::WalkDir;
 use crate::rag::{extract_document_text, RAGSystem};
 
 pub const LIBRARY_DIR: &str = "./library";
+pub const SEARCH_LIBRARY_TOOL: &str = "search_library";
+
+/// Instrucciones para el modelo cuando la biblioteca tiene contenido; se añade su índice.
+pub const LIBRARY_PROMPT: &str = "Tienes una biblioteca local con documentos del usuario y documentación web guardada en sesiones anteriores.
+Antes de buscar en internet, consulta la biblioteca con search_library cuando la pregunta pueda estar relacionada con su contenido \
+(por ejemplo, el framework o los documentos del proyecto). Para leer una página completa de la biblioteca usa read_webpage con su URL: \
+se usará la copia guardada sin conectarse a internet. Solo vuelve a descargarla (refresh=true) si el usuario lo pide explícitamente.
+Contenido de la biblioteca:";
 pub const DOCS_DIR: &str = "./doc_input";
 /// Fragmentos que devuelve una búsqueda en la biblioteca
 const SEARCH_RESULTS: usize = 5;
@@ -233,19 +241,41 @@ impl Library {
         lines.join("\n")
     }
 
-    /// Resultado de la herramienta search_library: los fragmentos más relevantes con su origen.
-    pub fn search_for_model(&self, query: &str) -> String {
+    /// Resultado de la herramienta search_library: los fragmentos más relevantes, con su origen,
+    /// y la lista de orígenes encontrados.
+    pub fn search_with_sources(&self, query: &str) -> (String, Vec<String>) {
         let results = self.index.search_quiet(query, SEARCH_RESULTS);
         if results.is_empty() {
-            return format!("No se encontró nada en la biblioteca para '{}'. Prueba con otros términos \
-                            (la búsqueda es por palabras exactas) o busca en internet.", query);
+            return (format!("No se encontró nada en la biblioteca para '{}'. Prueba con otros términos \
+                            (la búsqueda es por palabras exactas) o busca en internet.", query), Vec::new());
         }
         let mut text = format!("Fragmentos de la biblioteca para '{}':\n", query);
+        let mut sources: Vec<String> = Vec::new();
         for (i, (chunk, _)) in results.iter().enumerate() {
             text.push_str(&format!("\n[{}] Origen: {}\n{}\n", i + 1, chunk.source, chunk.text.trim()));
+            if !sources.contains(&chunk.source) {
+                sources.push(chunk.source.clone());
+            }
         }
-        text
+        (text, sources)
     }
+
+    /// Instrucciones e índice de la biblioteca para el prompt del modelo (vacío si no hay nada).
+    pub fn prompt_section(&self) -> Option<String> {
+        (!self.is_empty()).then(|| format!("{}\n{}", LIBRARY_PROMPT, self.overview()))
+    }
+}
+
+/// Ejecuta la herramienta search_library y muestra en pantalla qué se buscó.
+pub fn execute_search_tool(args: &serde_json::Value) -> (String, Vec<String>) {
+    let Some(query) = args.get("query").and_then(|q| q.as_str()).map(str::trim).filter(|q| !q.is_empty()) else {
+        return ("Error: falta el argumento 'query'".to_string(), Vec::new());
+    };
+    println!("{}", format!("📚 Buscando en la biblioteca: {}", query).bright_cyan());
+    let (text, sources) = global().search_with_sources(query);
+    let found = if sources.is_empty() { "sin resultados".to_string() } else { sources.join(", ") };
+    println!("{}", format!("   ↳ {}", found).bright_black());
+    (text, sources)
 }
 
 /// Biblioteca compartida por el chat, los agentes y los comandos.
@@ -312,7 +342,7 @@ mod tests {
         let entry = reopened.get("https://docs.rs/tokio").unwrap();
         assert_eq!(entry.kind, EntryKind::Web);
         assert_eq!(reopened.text(entry).unwrap(), "Tokio es un runtime asíncrono para Rust");
-        assert!(reopened.search_for_model("runtime asíncrono").contains("Origen: https://docs.rs/tokio"));
+        assert!(reopened.search_with_sources("runtime asíncrono").0.contains("Origen: https://docs.rs/tokio"));
         assert!(reopened.overview().contains("[web] https://docs.rs/tokio"));
 
         let mut reopened = reopened;
@@ -336,7 +366,7 @@ mod tests {
         fs::write(docs.join("imagen.png"), "no es texto").unwrap();
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!(report.added.len(), 1);
-        assert!(library.search_for_model("zeta").contains("zeta::run"));
+        assert!(library.search_with_sources("zeta").0.contains("zeta::run"));
 
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!((report.added.len(), report.updated.len(), report.unchanged), (0, 0, 1), "sin cambios no se reprocesa");
@@ -345,7 +375,7 @@ mod tests {
         fs::write(docs.join("guia.md"), "Guía del framework Zeta versión 2: usa zeta::start").unwrap();
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!(report.updated.len(), 1);
-        assert!(library.search_for_model("zeta").contains("zeta::start"));
+        assert!(library.search_with_sources("zeta").0.contains("zeta::start"));
 
         fs::remove_file(docs.join("guia.md")).unwrap();
         let report = library.sync_documents(&docs).unwrap();

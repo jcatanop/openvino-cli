@@ -1,5 +1,6 @@
 use anyhow::Result;
 use crate::browser;
+use crate::library;
 use reqwest::Client;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -385,6 +386,43 @@ pub fn is_web_tool(name: &str) -> bool {
 }
 
 /// Ejecuta web_search o read_webpage. Los errores se devuelven como texto para el modelo.
+/// Texto de una página, descargado o tomado de la biblioteca.
+pub struct PageText {
+    /// URL normalizada (sin el fragmento #...), que es la clave en la biblioteca
+    pub url: String,
+    pub text: String,
+    /// Fecha de la copia si viene de la biblioteca; None si se acaba de descargar
+    pub saved_on: Option<String>,
+}
+
+/// Lee una página: usa la copia de la biblioteca si existe y `refresh` es false; si no, la
+/// descarga y la guarda en la biblioteca para las próximas sesiones.
+pub async fn read_page(scraper: &WebScraper, url: &str, refresh: bool) -> Result<PageText> {
+    let url = normalize_url(url);
+    if !refresh {
+        let cached = {
+            let library = library::global();
+            library.get(&url).map(|entry| (library.text(entry), entry.updated.clone()))
+        };
+        if let Some((Ok(text), date)) = cached {
+            println!("{}", format!("📚 Desde la biblioteca: {} (guardada el {})", url, date).bright_cyan());
+            return Ok(PageText { url, text, saved_on: Some(date) });
+        }
+    }
+    let text = scraper.fetch_url_text(&url).await?;
+    match library::global().upsert(library::EntryKind::Web, &url, &url, &text, "") {
+        Ok(()) => println!("{}", format!("📚 Guardada en la biblioteca: {}", url).bright_black()),
+        Err(e) => println!("{}", format!("⚠️ No se pudo guardar en la biblioteca: {:#}", e).bright_yellow()),
+    }
+    Ok(PageText { url, text, saved_on: None })
+}
+
+/// La misma página con distinto fragmento (#seccion) es una sola entrada en la biblioteca.
+pub fn normalize_url(url: &str) -> String {
+    let url = url.trim();
+    url.split_once('#').map_or(url, |(base, _)| base).to_string()
+}
+
 /// Resultado de una herramienta web: lo que recibe el modelo y lo que se guarda en el log.
 /// En el log la página se guarda completa (hasta MAX_LOGGED_PAGE_CHARS), igual que con /web,
 /// para poder reutilizar su contenido sin volver a descargarla.
@@ -421,11 +459,23 @@ pub async fn execute_web_tool(scraper: &WebScraper, name: &str, args: &serde_jso
         },
         READ_WEBPAGE_TOOL => match arg("url") {
             Some(url) => match check_public_url(url) {
-                Ok(()) => scraper.fetch_url_text(url).await.map(|text| {
-                    let logged: String = text.chars().take(MAX_LOGGED_PAGE_CHARS).collect();
-                    log = Some(("Página web (read_webpage)".to_string(), format!("URL: {}\n\n{}", url, logged)));
-                    truncate_page(url, &text)
-                }),
+                Ok(()) => {
+                    let refresh = args.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+                    read_page(scraper, url, refresh).await.map(|page| match &page.saved_on {
+                        // Copia de la biblioteca: el texto completo ya está guardado, el log solo lo anota
+                        Some(date) => {
+                            log = Some(("Página web (desde la biblioteca)".to_string(),
+                                format!("URL: {}\nCopia guardada el {} (texto completo en {})", page.url, date, library::LIBRARY_DIR)));
+                            format!("{}\n\n[Copia guardada en la biblioteca el {}. Si el usuario pide información \
+                                     actualizada, vuelve a leerla con refresh=true.]", truncate_page(&page.url, &page.text), date)
+                        }
+                        None => {
+                            let logged: String = page.text.chars().take(MAX_LOGGED_PAGE_CHARS).collect();
+                            log = Some(("Página web (read_webpage)".to_string(), format!("URL: {}\n\n{}", page.url, logged)));
+                            truncate_page(&page.url, &page.text)
+                        }
+                    })
+                }
                 Err(e) => Err(e),
             },
             None => Err(anyhow::anyhow!("Falta el argumento 'url'")),
@@ -619,6 +669,12 @@ mod tests {
         assert!(out.for_model.starts_with("Error"));
         assert_eq!(out.log_title, "Herramienta read_webpage");
         assert!(out.log_content.starts_with("http://localhost:11434\nError"));
+    }
+
+    #[test]
+    fn normalizes_urls_without_fragment() {
+        assert_eq!(normalize_url(" https://docs.rs/tokio#select "), "https://docs.rs/tokio");
+        assert_eq!(normalize_url("https://docs.rs/tokio"), "https://docs.rs/tokio");
     }
 
     #[test]

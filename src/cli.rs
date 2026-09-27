@@ -10,15 +10,15 @@ use crate::library;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
 use crate::agent::{parse_text_tool_calls, Agent, AgentsConfig, load_config, parse_config, DEFAULT_AGENTS, split_agent_task, ConsoleApprover, AGENTS_FILE};
-use crate::tools::{self, Workspace, READ_WEBPAGE_TOOL, REVIEW_TOOL, WEB_SEARCH_TOOL};
-use crate::web_scraper::{execute_web_tool, is_web_tool, MAX_LOGGED_PAGE_CHARS};
+use crate::tools::{self, Workspace, READ_WEBPAGE_TOOL, REVIEW_TOOL, SEARCH_LIBRARY_TOOL, WEB_SEARCH_TOOL};
+use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
 use crate::chat_log;
 use crate::benchmark;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
-/// Rondas de búsqueda web como máximo antes de pedir al modelo que responda
-const MAX_CHAT_WEB_ROUNDS: usize = 4;
+/// Rondas de herramientas (biblioteca y web) como máximo antes de pedir al modelo que responda
+const MAX_CHAT_TOOL_ROUNDS: usize = 4;
 
 const CHAT_WEB_PROMPT: &str = "Tienes herramientas para buscar en internet (web_search) y leer páginas web (read_webpage).
 Úsalas solo cuando la pregunta necesite información que no conoces con seguridad o que puede haber cambiado: \
@@ -89,8 +89,10 @@ impl ModelCLI {
     pub async fn send_message(&mut self, user_input: String) -> Result<()> {
         self.append_to_log("Usuario", &user_input)?;
 
-        let library_empty = library::global().is_empty();
-        let final_message = if library_empty {
+        // Con modelos que admiten herramientas, el modelo consulta la biblioteca con search_library
+        // cuando lo necesita. Con los que no, se busca antes de cada mensaje, como antes.
+        let inject_library = !library::global().is_empty() && self.models_without_tools.contains(&self.model);
+        let final_message = if !inject_library {
             user_input.clone()
         } else {
             println!("{}", "🔍 Buscando en tu biblioteca...".bright_yellow());
@@ -122,7 +124,7 @@ impl ModelCLI {
         });
 
         println!("{}", format!("\n🤖 {} está pensando...", self.model).bright_green());
-        let assistant_response = self.answer_with_web_tools().await?;
+        let assistant_response = self.answer_with_tools().await?;
         self.append_to_log(&self.model, &assistant_response)?;
 
         self.messages.push(Message {
@@ -139,24 +141,20 @@ impl ModelCLI {
     }
 
     /// Obtiene la respuesta del modelo al historial actual, mostrándola a medida que llega.
-    /// Si la búsqueda web está activada y el modelo admite herramientas, puede buscar en
-    /// internet y leer páginas antes de responder; las fuentes se añaden al final.
-    async fn answer_with_web_tools(&mut self) -> Result<String> {
-        let mut tools = if self.web_tools_enabled() && !self.models_without_tools.contains(&self.model) {
-            tools::definitions_for(&[WEB_SEARCH_TOOL.to_string(), READ_WEBPAGE_TOOL.to_string()])
-        } else {
-            Vec::new()
-        };
+    /// Si el modelo admite herramientas, puede consultar la biblioteca y (si está activado)
+    /// buscar en internet y leer páginas antes de responder; las fuentes se añaden al final.
+    async fn answer_with_tools(&mut self) -> Result<String> {
+        let mut tools = self.chat_tools();
         let mut request: Vec<AgentMessage> = self.messages.iter().map(|m| AgentMessage::new(&m.role, &m.content)).collect();
         let mut sources: Vec<String> = Vec::new();
         let mut rounds = 0;
 
         let answer = loop {
             // En la última ronda no se ofrecen herramientas, para que el modelo responda
-            let offered = if rounds < MAX_CHAT_WEB_ROUNDS { tools.clone() } else { Vec::new() };
+            let offered = if rounds < MAX_CHAT_TOOL_ROUNDS { tools.clone() } else { Vec::new() };
             let mut messages = Vec::new();
-            if !offered.is_empty() {
-                messages.push(AgentMessage::new("system", CHAT_WEB_PROMPT));
+            if let Some(prompt) = chat_system_prompt(&offered) {
+                messages.push(AgentMessage::new("system", prompt));
             }
             messages.extend(request.iter().cloned());
 
@@ -175,9 +173,16 @@ impl ModelCLI {
             }
             let reply = match result {
                 Err(e) if !offered.is_empty() && OllamaClient::is_tools_unsupported(&e) => {
-                    println!("{}", format!("ℹ️  {} no admite herramientas: responde sin buscar en internet.", self.model).bright_black());
+                    println!("{}", format!("ℹ️  {} no admite herramientas: responde sin buscar en internet ni en la biblioteca por su cuenta.", self.model).bright_black());
                     self.models_without_tools.insert(self.model.clone());
                     tools.clear();
+                    // Sin herramientas, añadir el contexto de la biblioteca al mensaje, como hace /load
+                    if let Some(last) = request.iter_mut().rev().find(|m| m.role == "user") {
+                        let context = library::global().index().get_relevant_context(&last.content, 5);
+                        if !context.is_empty() {
+                            last.content = format!("{}\n\n{}", context, last.content);
+                        }
+                    }
                     continue;
                 }
                 other => other?,
@@ -185,7 +190,9 @@ impl ModelCLI {
 
             let mut calls = reply.tool_calls.clone();
             if calls.is_empty() && !offered.is_empty() {
-                calls = parse_text_tool_calls(&reply.content).into_iter().filter(|c| is_web_tool(&c.function.name)).collect();
+                calls = parse_text_tool_calls(&reply.content).into_iter()
+                    .filter(|c| is_web_tool(&c.function.name) || c.function.name == SEARCH_LIBRARY_TOOL)
+                    .collect();
             }
             if calls.is_empty() {
                 break reply.content;
@@ -199,6 +206,14 @@ impl ModelCLI {
                 let (output, log_entry) = if is_web_tool(&name) {
                     let out = execute_web_tool(&self.web_scraper, &name, &args).await;
                     (out.for_model, Some((out.log_title, out.log_content)))
+                } else if name == SEARCH_LIBRARY_TOOL {
+                    let (text, found) = library::execute_search_tool(&args);
+                    for source in found {
+                        if !sources.contains(&source) {
+                            sources.push(source);
+                        }
+                    }
+                    (text, None)
                 } else {
                     (format!("Error: la herramienta '{}' no está disponible en el chat", name), None)
                 };
@@ -225,6 +240,70 @@ impl ModelCLI {
         Ok(format!("{}\n\n{}", answer.trim_end(), sources_text))
     }
 
+    /// "/refresh <url>": vuelve a descargar una página y actualiza su copia en la biblioteca.
+    pub async fn refresh_page(&self, url: &str) -> Result<()> {
+        let page = read_page(&self.web_scraper, url, true).await?;
+        println!("{}", format!("✅ Página actualizada en la biblioteca ({} caracteres).", page.text.chars().count()).bright_green());
+        self.append_to_log("Página web actualizada (/refresh)", &format!("URL: {}\n\n{}",
+            page.url, page.text.chars().take(MAX_LOGGED_PAGE_CHARS).collect::<String>()))
+    }
+
+    /// "/library": muestra el contenido de la biblioteca.
+    pub fn show_library(&self) {
+        let library = library::global();
+        println!("\n{}", format!("=== BIBLIOTECA ({}) ===", library::LIBRARY_DIR).bright_yellow());
+        if library.is_empty() {
+            println!("{}", "Está vacía. Se llena al leer páginas web (/web o read_webpage) y con /load para tus documentos.".bright_black());
+            return;
+        }
+        for kind in [library::EntryKind::Document, library::EntryKind::Web] {
+            let entries: Vec<_> = library.entries().iter().filter(|e| e.kind == kind).collect();
+            if entries.is_empty() {
+                continue;
+            }
+            let title = if kind == library::EntryKind::Document { "Documentos" } else { "Páginas web" };
+            println!("{}", format!("{} ({}):", title, entries.len()).bright_green());
+            for entry in entries {
+                println!("  {}  {}", entry.source.bright_cyan(), format!("{} caracteres · actualizado {}", entry.chars, entry.updated).bright_black());
+            }
+        }
+        let total: usize = library.entries().iter().map(|e| e.chars).sum();
+        println!("{}", format!("Total: {} entradas, {} caracteres, {} fragmentos indexados.",
+            library.entries().len(), total, library.index().chunks.len()).bright_black());
+        println!("{}", "Actualizar una página: /refresh <url> · Quitar una entrada: /library remove <url o ruta>".bright_black());
+    }
+
+    /// "/library remove <origen>": quita una página o documento de la biblioteca.
+    pub fn remove_from_library(&self, source: &str) -> Result<()> {
+        let source = if source.starts_with("http") { normalize_url(source) } else { source.trim().trim_start_matches("./").to_string() };
+        if library::global().remove(&source)? {
+            println!("{}", format!("🗑️  Quitado de la biblioteca: {}", source).bright_green());
+            if source.starts_with(library::DOCS_DIR.trim_start_matches("./")) {
+                println!("{}", "   Si el archivo sigue en doc_input, el próximo /load lo volverá a añadir.".bright_black());
+            }
+        } else {
+            println!("{}", format!("No hay nada en la biblioteca con el origen '{}'. Usa /library para ver el contenido.", source).bright_yellow());
+        }
+        Ok(())
+    }
+
+    /// Herramientas que se ofrecen al modelo del chat: search_library si la biblioteca tiene
+    /// contenido y web_search/read_webpage si la búsqueda web está activada.
+    fn chat_tools(&self) -> Vec<serde_json::Value> {
+        if self.models_without_tools.contains(&self.model) {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        if !library::global().is_empty() {
+            names.push(SEARCH_LIBRARY_TOOL.to_string());
+        }
+        if self.web_tools_enabled() {
+            names.push(WEB_SEARCH_TOOL.to_string());
+            names.push(READ_WEBPAGE_TOOL.to_string());
+        }
+        tools::definitions_for(&names)
+    }
+
     /// Lee [chat] web_tools de agents.toml en cada mensaje, para que los cambios se apliquen sin reiniciar.
     fn web_tools_enabled(&self) -> bool {
         match load_config(Path::new(AGENTS_FILE)) {
@@ -237,8 +316,13 @@ impl ModelCLI {
     }
 
     pub async fn process_web_url(&mut self, url: &str, question: Option<&str>) -> Result<()> {
-        match self.web_scraper.fetch_url_text(url).await {
-            Ok(content) => {
+        // Usa la copia de la biblioteca si existe (para actualizarla: /refresh <url>)
+        match read_page(&self.web_scraper, url, false).await {
+            Ok(page) => {
+                if page.saved_on.is_some() {
+                    println!("{}", format!("   Para descargarla de nuevo: /refresh {}", page.url).bright_black());
+                }
+                let content = page.text;
                 let max_len = MAX_LOGGED_PAGE_CHARS;
                 let trimmed_content = if content.chars().count() > max_len {
                     format!("{}... [texto truncado]", content.chars().take(max_len).collect::<String>())
@@ -549,7 +633,7 @@ impl ModelCLI {
         println!("{}  - Limpiar pantalla y contexto", "/clear".bright_cyan());
         println!("{}  - Mostrar estadísticas", "/stats".bright_cyan());
         println!("{}  - Mostrar ubicación del log", "/log".bright_cyan());
-        println!("{}  - Cargar documentos (RAG)", "/load".bright_cyan());
+        println!("{}  - Añadir los documentos de ./doc_input a la biblioteca", "/load".bright_cyan());
         println!("{}  - Buscar en documentos (debug)", "/search <término>".bright_cyan());
         println!("{}  - Diagnóstico RAG", "/debug".bright_cyan());
         println!("{}  - Leer una página web", "/web <URL>".bright_cyan());
@@ -560,6 +644,9 @@ impl ModelCLI {
         println!("{}  - El orquestador reparte un proyecto nuevo entre los agentes", "/project <descripción>".bright_cyan());
         println!("{}  - Continuar un proyecto existente de ./workspace", "/project <carpeta>: <cambios>".bright_cyan());
         println!("{}  - Probar los modelos locales y asignarlos a cada rol", "/set_agents".bright_cyan());
+        println!("{}  - Ver la biblioteca (documentos y páginas guardadas)", "/library".bright_cyan());
+        println!("{}  - Quitar una entrada de la biblioteca", "/library remove <url o ruta>".bright_cyan());
+        println!("{}  - Volver a descargar una página de la biblioteca", "/refresh <url>".bright_cyan());
         println!("{}  - Cambiar de modelo", "/switch <modelo>".bright_cyan());
         println!("{}  - Guardar conversación", "/save [nombre]".bright_cyan());
         println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());
@@ -806,6 +893,21 @@ pub fn existing_projects() -> Vec<String> {
         .unwrap_or_default();
     projects.sort();
     projects
+}
+
+/// Instrucciones de sistema del chat según las herramientas ofrecidas (None si no hay ninguna).
+fn chat_system_prompt(offered: &[serde_json::Value]) -> Option<String> {
+    let offers = |name: &str| offered.iter().any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some(name));
+    let mut parts = Vec::new();
+    if offers(SEARCH_LIBRARY_TOOL) {
+        if let Some(section) = library::global().prompt_section() {
+            parts.push(section);
+        }
+    }
+    if offers(WEB_SEARCH_TOOL) {
+        parts.push(CHAT_WEB_PROMPT.to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 fn ask_yes_no(question: &str) -> bool {

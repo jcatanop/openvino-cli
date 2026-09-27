@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use walkdir::WalkDir;
 
+pub use crate::library::SEARCH_LIBRARY_TOOL;
 pub use crate::web_scraper::{READ_WEBPAGE_TOOL, WEB_SEARCH_TOOL};
 
 const MAX_READ_CHARS: usize = 100_000;
@@ -223,17 +224,27 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             READ_WEBPAGE_TOOL,
-            "Lee el texto de una página web pública (por ejemplo, un resultado de web_search o la documentación oficial de una librería).",
-            json!({ "url": { "type": "string", "description": "URL completa, empezando por http:// o https://" } }),
+            "Lee el texto de una página web pública (por ejemplo, un resultado de web_search o la documentación oficial de una librería). \
+             Las páginas leídas se guardan en la biblioteca y las siguientes lecturas usan esa copia sin conectarse a internet.",
+            json!({
+                "url": { "type": "string", "description": "URL completa, empezando por http:// o https://" },
+                "refresh": { "type": "boolean", "description": "true solo si el usuario pide explícitamente actualizar la página: la descarga de nuevo aunque esté en la biblioteca" },
+            }),
             &["url"],
+        ),
+        tool(
+            SEARCH_LIBRARY_TOOL,
+            "Busca en la biblioteca local (documentos del usuario y páginas web guardadas en sesiones anteriores) y devuelve los fragmentos más relevantes con su origen. No usa internet.",
+            json!({ "query": { "type": "string", "description": "Palabras clave; la búsqueda es por palabras exactas, usa los términos que aparecerían en el documento" } }),
+            &["query"],
         ),
     ]
 }
 
 /// Herramienta de revisión visual; la ejecuta el agente porque necesita un modelo con visión.
 pub const REVIEW_TOOL: &str = "review_visual";
-pub const TOOL_NAMES: [&str; 7] = [
-    "list_files", "read_file", "write_file", "run_command", REVIEW_TOOL, WEB_SEARCH_TOOL, READ_WEBPAGE_TOOL,
+pub const TOOL_NAMES: [&str; 8] = [
+    "list_files", "read_file", "write_file", "run_command", REVIEW_TOOL, WEB_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_LIBRARY_TOOL,
 ];
 
 pub fn is_known_tool(name: &str) -> bool {
