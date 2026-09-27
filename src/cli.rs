@@ -5,7 +5,7 @@ use colored::*;
 use futures_util::StreamExt;
 use chrono::Local;
 
-use crate::ollama::{OllamaClient, ChatRequest, Message};
+use crate::ollama::{OllamaClient, ChatRequest, Message, ModelInfo};
 use crate::rag::RAGSystem;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
@@ -394,50 +394,89 @@ pub fn show_welcome_banner() {
     "#.bright_green());
 }
 
-pub fn show_model_selection_menu() {
+/// Resultado de interpretar lo que el usuario escribe en el menú de modelos.
+#[derive(Debug, PartialEq)]
+enum ModelChoice {
+    Model(String),
+    Manual,
+    Exit,
+    Invalid,
+}
+
+fn parse_model_choice(input: &str, models: &[ModelInfo]) -> ModelChoice {
+    let input = input.trim();
+    match input.to_lowercase().as_str() {
+        "s" | "salir" => return ModelChoice::Exit,
+        "m" => return ModelChoice::Manual,
+        _ => {}
+    }
+    if let Ok(n) = input.parse::<usize>() {
+        return match models.get(n.wrapping_sub(1)) {
+            Some(m) => ModelChoice::Model(m.name.clone()),
+            None => ModelChoice::Invalid,
+        };
+    }
+    // También se acepta escribir el nombre exacto de un modelo de la lista
+    match models.iter().find(|m| m.name == input) {
+        Some(m) => ModelChoice::Model(m.name.clone()),
+        None => ModelChoice::Invalid,
+    }
+}
+
+fn format_model_line(index: usize, model: &ModelInfo) -> String {
+    let mut details = Vec::new();
+    if let Some(params) = &model.parameter_size {
+        details.push(params.clone());
+    }
+    if model.is_remote {
+        details.push("nube".to_string());
+    } else if model.size_bytes > 0 {
+        details.push(format!("{:.1} GB", model.size_bytes as f64 / 1e9));
+    }
+    if details.is_empty() {
+        format!("{:>2}. {}", index, model.name)
+    } else {
+        format!("{:>2}. {}  ({})", index, model.name, details.join(", "))
+    }
+}
+
+pub fn show_model_selection_menu(models: &[ModelInfo]) {
     println!("\n{}", "=== SELECCIÓN DE MODELO ===".bright_yellow());
-    println!("{}", "1. Llama 3.2 3B (Recomendado)".bright_cyan());
-    println!("{}", "2. DeepSeek R1 7B (Más potente)".bright_cyan());
-    println!("{}", "3. Phi-3.5 (Bueno para contexto largo)".bright_cyan());
-    println!("{}", "4. Ingresar modelo personalizado".bright_cyan());
-    println!("{}", "5. Salir".bright_red());
+    if models.is_empty() {
+        println!("{}", "⚠️ No se encontraron modelos de chat instalados en Ollama.".bright_yellow());
+        println!("{}", "   Descarga uno con: ollama pull <modelo>".bright_black());
+    }
+    for (i, model) in models.iter().enumerate() {
+        println!("{}", format_model_line(i + 1, model).bright_cyan());
+    }
+    println!("{}", " m. Ingresar nombre manualmente".bright_white());
+    println!("{}", " s. Salir".bright_red());
     println!();
 }
 
 pub async fn select_model(client: &OllamaClient) -> Result<String> {
-    let available_models = client.get_available_models().await;
-    
-    if !available_models.is_empty() {
-        println!("{}", format!("📦 Modelos disponibles: {}", available_models.join(", ")).bright_green());
-    }
-    
+    let models = client.get_available_models().await;
+
     loop {
-        show_model_selection_menu();
-        
-        print!("{}", "Selecciona una opción (1-5): ".bright_green());
+        show_model_selection_menu(&models);
+
+        let prompt = if models.is_empty() {
+            "Selecciona una opción (m/s): ".to_string()
+        } else {
+            format!("Selecciona un modelo (1-{}, m, s): ", models.len())
+        };
+        print!("{}", prompt.bright_green());
         io::stdout().flush()?;
-        
+
         let mut choice = String::new();
         io::stdin().read_line(&mut choice)?;
-        let choice = choice.trim();
-        
-        match choice {
-            "1" => {
-                let model = "llama3.2:3b".to_string();
+
+        match parse_model_choice(&choice, &models) {
+            ModelChoice::Model(model) => {
                 println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
                 return Ok(model);
             }
-            "2" => {
-                let model = "deepseek-r1:7b".to_string();
-                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
-                return Ok(model);
-            }
-            "3" => {
-                let model = "phi3.5".to_string();
-                println!("{}", format!("✅ Seleccionado: {}", model).bright_green());
-                return Ok(model);
-            }
-            "4" => {
+            ModelChoice::Manual => {
                 print!("{}", "Ingresa el nombre del modelo: ".bright_cyan());
                 io::stdout().flush()?;
                 let mut custom_model = String::new();
@@ -448,13 +487,46 @@ pub async fn select_model(client: &OllamaClient) -> Result<String> {
                     return Ok(custom_model);
                 }
             }
-            "5" => {
+            ModelChoice::Exit => {
                 println!("{}", "¡Hasta luego!".bright_yellow());
                 std::process::exit(0);
             }
-            _ => {
+            ModelChoice::Invalid => {
                 println!("{}", "❌ Opción no válida.".bright_red());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn models() -> Vec<ModelInfo> {
+        ["gemma4:12b", "llama3.1:8b"].iter()
+            .map(|n| ModelInfo { name: n.to_string(), parameter_size: None, size_bytes: 0, is_remote: false })
+            .collect()
+    }
+
+    #[test]
+    fn selects_model_by_number() {
+        assert_eq!(parse_model_choice("2\n", &models()), ModelChoice::Model("llama3.1:8b".into()));
+    }
+
+    #[test]
+    fn selects_model_by_exact_name() {
+        assert_eq!(parse_model_choice("gemma4:12b", &models()), ModelChoice::Model("gemma4:12b".into()));
+    }
+
+    #[test]
+    fn rejects_out_of_range_numbers() {
+        assert_eq!(parse_model_choice("0", &models()), ModelChoice::Invalid);
+        assert_eq!(parse_model_choice("3", &models()), ModelChoice::Invalid);
+    }
+
+    #[test]
+    fn handles_manual_and_exit() {
+        assert_eq!(parse_model_choice("M", &models()), ModelChoice::Manual);
+        assert_eq!(parse_model_choice("s", &models()), ModelChoice::Exit);
     }
 }

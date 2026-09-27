@@ -19,6 +19,37 @@ pub struct StreamResponse {
     pub message: Option<Message>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelInfo {
+    pub name: String,
+    pub parameter_size: Option<String>,
+    pub size_bytes: u64,
+    /// El modelo se ejecuta en un servidor remoto (p. ej. modelos `:cloud` de ollama.com)
+    pub is_remote: bool,
+}
+
+/// Extrae los modelos de chat de la respuesta de /api/tags, ordenados por nombre.
+/// Las versiones antiguas de Ollama no envían `capabilities`; en ese caso se incluye el modelo.
+fn parse_chat_models(json: &serde_json::Value) -> Vec<ModelInfo> {
+    let mut models: Vec<ModelInfo> = json.get("models")
+        .and_then(|m| m.as_array())
+        .map(|models| models.iter()
+            .filter(|m| match m.get("capabilities").and_then(|c| c.as_array()) {
+                Some(caps) => caps.iter().any(|c| c.as_str() == Some("completion")),
+                None => true,
+            })
+            .filter_map(|m| Some(ModelInfo {
+                name: m.get("name")?.as_str()?.to_string(),
+                parameter_size: m.pointer("/details/parameter_size").and_then(|p| p.as_str()).map(String::from),
+                size_bytes: m.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                is_remote: m.get("remote_host").is_some(),
+            }))
+            .collect())
+        .unwrap_or_default();
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    models
+}
+
 pub struct OllamaClient {
     client: Client,
     api_url: String,
@@ -40,16 +71,12 @@ impl OllamaClient {
             .await
     }
 
-    pub async fn get_available_models(&self) -> Vec<String> {
+    /// Modelos instalados en Ollama que sirven para chatear (se excluyen los de solo embeddings).
+    pub async fn get_available_models(&self) -> Vec<ModelInfo> {
         match self.client.get("http://localhost:11434/api/tags").send().await {
             Ok(response) => {
                 if let Ok(json) = response.json::<serde_json::Value>().await {
-                    if let Some(models) = json.get("models").and_then(|m| m.as_array()) {
-                        return models.iter()
-                            .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
-                            .map(|s| s.to_string())
-                            .collect();
-                    }
+                    return parse_chat_models(&json);
                 }
             }
             Err(_) => {}
@@ -71,5 +98,22 @@ impl OllamaClient {
     pub async fn check_connection(&self) -> Result<(), reqwest::Error> {
         self.client.get("http://localhost:11434").send().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excludes_embedding_only_models_and_sorts() {
+        let json = serde_json::json!({ "models": [
+            { "name": "qwen2.5-coder:7b", "size": 4683087561u64, "details": { "parameter_size": "7.6B" }, "capabilities": ["completion", "tools"] },
+            { "name": "nomic-embed-text:latest", "size": 274302450u64, "capabilities": ["embedding"] },
+            { "name": "gemma4:12b", "size": 7600000000u64, "capabilities": ["completion", "vision"] },
+            { "name": "old-ollama-model", "size": 1u64 }
+        ]});
+        let names: Vec<String> = parse_chat_models(&json).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, vec!["gemma4:12b", "old-ollama-model", "qwen2.5-coder:7b"]);
     }
 }
