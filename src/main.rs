@@ -11,6 +11,7 @@ mod benchmark;
 mod browser;
 mod chat_log;
 mod library;
+mod skills;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -256,6 +257,14 @@ async fn main() -> Result<()> {
             }
             cmd if cmd.to_lowercase() == "/rag_only" || cmd.to_lowercase().starts_with("/rag_only ") => {
                 cli.set_rag_only(&cmd["/rag_only".len()..]);
+                continue;
+            }
+            "/skills" => {
+                cli.show_skills();
+                continue;
+            }
+            cmd if cmd.starts_with("/skill ") => {
+                cli.toggle_skill(cmd.trim_start_matches("/skill "));
                 continue;
             }
             "/library" => {

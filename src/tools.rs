@@ -6,6 +6,7 @@ use std::time::Duration;
 use walkdir::WalkDir;
 
 pub use crate::library::SEARCH_LIBRARY_TOOL;
+pub use crate::skills::{ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, RUN_SKILL_SCRIPT_TOOL};
 pub use crate::web_scraper::{READ_WEBPAGE_TOOL, WEB_SEARCH_TOOL};
 
 const MAX_READ_CHARS: usize = 100_000;
@@ -179,7 +180,7 @@ pub fn definitions() -> Vec<Value> {
             "parameters": { "type": "object", "properties": properties, "required": required },
         }
     });
-    vec![
+    let mut all = vec![
         tool(
             "list_files",
             "Lista recursivamente los archivos de un directorio del workspace.",
@@ -238,13 +239,16 @@ pub fn definitions() -> Vec<Value> {
             json!({ "query": { "type": "string", "description": "Palabras clave; la búsqueda es por palabras exactas, usa los términos que aparecerían en el documento" } }),
             &["query"],
         ),
-    ]
+    ];
+    all.extend(crate::skills::definitions());
+    all
 }
 
 /// Herramienta de revisión visual; la ejecuta el agente porque necesita un modelo con visión.
 pub const REVIEW_TOOL: &str = "review_visual";
-pub const TOOL_NAMES: [&str; 8] = [
+pub const TOOL_NAMES: [&str; 11] = [
     "list_files", "read_file", "write_file", "run_command", REVIEW_TOOL, WEB_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_LIBRARY_TOOL,
+    ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, RUN_SKILL_SCRIPT_TOOL,
 ];
 
 pub fn is_known_tool(name: &str) -> bool {

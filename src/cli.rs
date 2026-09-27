@@ -10,7 +10,8 @@ use crate::library;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
 use crate::agent::{parse_text_tool_calls, Agent, AgentsConfig, load_config, parse_config, DEFAULT_AGENTS, split_agent_task, ConsoleApprover, AGENTS_FILE};
-use crate::tools::{self, Workspace, READ_WEBPAGE_TOOL, REVIEW_TOOL, SEARCH_LIBRARY_TOOL, WEB_SEARCH_TOOL};
+use crate::tools::{self, Workspace, ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, READ_WEBPAGE_TOOL, REVIEW_TOOL, RUN_SKILL_SCRIPT_TOOL, SEARCH_LIBRARY_TOOL, WEB_SEARCH_TOOL};
+use crate::skills;
 use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
 use crate::chat_log;
@@ -51,6 +52,8 @@ pub struct ModelCLI {
     models_without_tools: HashSet<String>,
     /// Modo /RAG_only: responder solo con los documentos de doc_input
     rag_only: bool,
+    /// Skills activados a mano con /skill <nombre> para esta conversación
+    active_skills: Vec<String>,
 }
 
 impl ModelCLI {
@@ -95,6 +98,7 @@ impl ModelCLI {
             conversation_manager: ConversationManager::new(),
             models_without_tools: HashSet::new(),
             rag_only: false,
+            active_skills: Vec::new(),
         }
     }
 
@@ -256,7 +260,7 @@ impl ModelCLI {
             // En la última ronda no se ofrecen herramientas, para que el modelo responda
             let offered = if rounds < MAX_CHAT_TOOL_ROUNDS { tools.clone() } else { Vec::new() };
             let mut messages = Vec::new();
-            if let Some(prompt) = chat_system_prompt(&offered) {
+            if let Some(prompt) = chat_system_prompt(&offered, &self.active_skills) {
                 messages.push(AgentMessage::new("system", prompt));
             }
             messages.extend(request.iter().cloned());
@@ -294,7 +298,7 @@ impl ModelCLI {
             let mut calls = reply.tool_calls.clone();
             if calls.is_empty() && !offered.is_empty() {
                 calls = parse_text_tool_calls(&reply.content).into_iter()
-                    .filter(|c| is_web_tool(&c.function.name) || c.function.name == SEARCH_LIBRARY_TOOL)
+                    .filter(|c| is_web_tool(&c.function.name) || c.function.name == SEARCH_LIBRARY_TOOL || skills::is_skill_tool(&c.function.name))
                     .collect();
             }
             if calls.is_empty() {
@@ -309,6 +313,14 @@ impl ModelCLI {
                 let (output, log_entry) = if is_web_tool(&name) {
                     let out = execute_web_tool(&self.web_scraper, &name, &args).await;
                     (out.for_model, Some((out.log_title, out.log_content)))
+                } else if skills::is_skill_tool(&name) {
+                    // En el chat, los scripts de skills se ejecutan en ./workspace
+                    let text = skills::execute(&name, &args, Path::new(WORKSPACE_DIR), &mut ConsoleApprover::new()).await;
+                    if name != ACTIVATE_SKILL_TOOL {
+                        let detail = args.get("script").or_else(|| args.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+                        self.append_to_log(&format!("Skill · {}", name), &format!("{}\n{}", detail, text))?;
+                    }
+                    (text, None)
                 } else if name == SEARCH_LIBRARY_TOOL {
                     let (text, found) = library::execute_search_tool(&args);
                     for source in found {
@@ -349,6 +361,56 @@ impl ModelCLI {
         println!("{}", format!("✅ Página actualizada en la biblioteca ({} caracteres).", page.text.chars().count()).bright_green());
         self.append_to_log("Página web actualizada (/refresh)", &format!("URL: {}\n\n{}",
             page.url, page.text.chars().take(MAX_LOGGED_PAGE_CHARS).collect::<String>()))
+    }
+
+    /// "/skills": lista los skills instalados, su estado de confianza y los que no son válidos.
+    pub fn show_skills(&self) {
+        let catalog = skills::catalog();
+        println!("\n{}", format!("=== SKILLS ({}) ===", skills::SKILLS_DIR).bright_yellow());
+        if catalog.items.is_empty() && catalog.invalid.is_empty() {
+            println!("{}", "No hay skills. Crea uno con /skill new <nombre> o instala uno descargado con /skill install <carpeta o .zip>.".bright_black());
+            return;
+        }
+        for item in &catalog.items {
+            let active = if self.active_skills.contains(&item.skill.name) { " [activo]".bright_green().to_string() } else { String::new() };
+            let status = match (item.trust, &item.entry) {
+                (skills::Trust::Trusted, Some(e)) if e.origin == skills::Origin::Creado => "✅ creado por ti".bright_green().to_string(),
+                (skills::Trust::Trusted, Some(e)) => format!("✅ instalado · riesgo {} · revisado {}", e.risk, e.reviewed).bright_green().to_string(),
+                (skills::Trust::Modified, _) => "⚠️  cambió desde su revisión: /skill review para volver a revisarlo".bright_yellow().to_string(),
+                _ => "⚠️  sin revisar: /skill review para revisarlo y habilitarlo".bright_yellow().to_string(),
+            };
+            println!("{}{}  {}", item.skill.name.bright_cyan(), active, status);
+            println!("   {}", item.skill.description.chars().take(160).collect::<String>().bright_black());
+        }
+        for (dir, problems) in &catalog.invalid {
+            println!("{}  {}", dir.bright_red(), "❌ no cumple el formato de skill:".bright_red());
+            for problem in problems {
+                println!("   - {}", problem);
+            }
+        }
+        println!("{}", "Solo los skills ✅ están disponibles para el modelo. Activar a mano: /skill <nombre> · desactivar: /skill off".bright_black());
+    }
+
+    /// "/skill <nombre>": activa un skill para esta conversación; "/skill off" desactiva todos.
+    pub fn toggle_skill(&mut self, argument: &str) {
+        let name = argument.trim();
+        if name == "off" {
+            self.active_skills.clear();
+            println!("{}", "🧩 Skills activados a mano: ninguno.".bright_green());
+            return;
+        }
+        match skills::catalog().find_trusted(name) {
+            Some(skill) => {
+                if !self.active_skills.contains(&skill.name) {
+                    self.active_skills.push(skill.name.clone());
+                }
+                println!("{}", format!("🧩 Skill '{}' activado para esta conversación. El modelo seguirá sus instrucciones.", skill.name).bright_green());
+                if self.models_without_tools.contains(&self.model) {
+                    println!("{}", "   Este modelo no admite herramientas: podrá seguir las instrucciones, pero no leer archivos del skill ni ejecutar sus scripts.".bright_black());
+                }
+            }
+            None => println!("{}", format!("No hay ningún skill disponible llamado '{}'. Usa /skills para ver la lista.", name).bright_yellow()),
+        }
     }
 
     /// "/library": muestra el contenido de la biblioteca.
@@ -399,6 +461,9 @@ impl ModelCLI {
         let mut names = Vec::new();
         if !library::global().is_empty() {
             names.push(SEARCH_LIBRARY_TOOL.to_string());
+        }
+        if !skills::catalog().trusted().is_empty() {
+            names.extend([ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, RUN_SKILL_SCRIPT_TOOL].map(String::from));
         }
         if self.web_tools_enabled() {
             names.push(WEB_SEARCH_TOOL.to_string());
@@ -756,6 +821,8 @@ impl ModelCLI {
         println!("{}  - Continuar un proyecto existente de ./workspace", "/project <carpeta>: <cambios>".bright_cyan());
         println!("{}  - Probar los modelos locales y asignarlos a cada rol", "/set_agents".bright_cyan());
         println!("{}  - Responder solo con los documentos de doc_input", "/RAG_only [on|off]".bright_cyan());
+        println!("{}  - Listar los skills instalados", "/skills".bright_cyan());
+        println!("{}  - Activar un skill para la conversación (off: desactivar)", "/skill <nombre> | /skill off".bright_cyan());
         println!("{}  - Ver la biblioteca (documentos y páginas guardadas)", "/library".bright_cyan());
         println!("{}  - Quitar una entrada de la biblioteca", "/library remove <url o ruta>".bright_cyan());
         println!("{}  - Volver a descargar una página de la biblioteca", "/refresh <url>".bright_cyan());
@@ -1007,10 +1074,22 @@ pub fn existing_projects() -> Vec<String> {
     projects
 }
 
-/// Instrucciones de sistema del chat según las herramientas ofrecidas (None si no hay ninguna).
-fn chat_system_prompt(offered: &[serde_json::Value]) -> Option<String> {
+/// Instrucciones de sistema del chat según las herramientas ofrecidas y los skills activados
+/// a mano (None si no hay nada que indicar).
+fn chat_system_prompt(offered: &[serde_json::Value], active_skills: &[String]) -> Option<String> {
     let offers = |name: &str| offered.iter().any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some(name));
     let mut parts = Vec::new();
+    let catalog = skills::catalog();
+    for name in active_skills {
+        if let Some(skill) = catalog.find_trusted(name) {
+            parts.push(skills::activated_instructions(skill));
+        }
+    }
+    if offers(ACTIVATE_SKILL_TOOL) {
+        if let Some(section) = skills::prompt_section(&catalog) {
+            parts.push(section);
+        }
+    }
     if offers(SEARCH_LIBRARY_TOOL) {
         if let Some(section) = library::global().prompt_section() {
             parts.push(section);

@@ -307,7 +307,7 @@ pub fn global() -> MutexGuard<'static, Library> {
 }
 
 /// Hash FNV-1a de 64 bits: estable entre ejecuciones y versiones de Rust.
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in bytes {
         hash ^= *byte as u64;
