@@ -98,12 +98,12 @@ Si escribes un comando que no existe (por ejemplo, con una errata), el programa 
   ... primera línea
   ... segunda línea """
   ```
-- **Log de la sesión:** cada sesión se registra en `chat_logs/conversacion_<fecha>.txt`.
-- **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios.
+- **Log de la sesión:** cada sesión se registra en `chat_logs/conversacion_<fecha>.txt`. Además de los mensajes, guarda el texto completo de las páginas leídas (con `/web` o cuando el modelo o un agente usan `read_webpage`, hasta 200.000 caracteres por página) y los resultados de las búsquedas, para que puedas reutilizar ese contenido sin volver a descargarlo.
+- **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios. La carpeta se crea la primera vez que se guarda algo.
 
 ## Documentos propios (RAG)
 
-1. Copia tus documentos en la carpeta `doc_input/`. Formatos admitidos: `.pdf`, `.md`, `.txt` y `.text`.
+1. Copia tus documentos en la carpeta `doc_input/`. Formatos admitidos: `.pdf`, `.md`, `.txt` y `.text`. Si la carpeta no existe, `/load` la crea y te avisa.
 2. Ejecuta `/load`. Verás cuántos fragmentos se cargaron.
 3. Pregunta con normalidad. Antes de cada mensaje, el programa busca los fragmentos más relevantes y se los pasa al modelo como contexto.
 
@@ -146,12 +146,12 @@ Fuentes consultadas:
 ```
 
 - **Herramientas:** `web_search` busca en DuckDuckGo (sin registro ni clave) y `read_webpage` lee el texto de una página. El modelo decide cuándo usarlas; para conversación o preguntas generales responde sin buscar.
-- **Visibilidad:** cada búsqueda y cada página leída se muestran en pantalla y quedan en el log de la sesión. En el chat, las páginas leídas se listan al final de la respuesta como "Fuentes consultadas".
+- **Visibilidad:** cada búsqueda y cada página leída se muestran en pantalla. En el log de la sesión quedan los resultados de cada búsqueda y el texto completo de cada página leída (también las que leen los agentes), aunque el modelo solo reciba los primeros 12.000 caracteres. En el chat, las páginas leídas se listan al final de la respuesta como "Fuentes consultadas".
 - **Privacidad:** las búsquedas y las páginas leídas salen de tu equipo hacia internet. Para desactivarlo en el chat, pon `web_tools = false` en la sección `[chat]` de `agents.toml`; en los agentes, quita `web_search` y `read_webpage` de su lista `tools`.
 - **Seguridad:** `read_webpage` solo lee páginas públicas: rechaza `localhost` y direcciones de la red local.
 - **Modelos sin herramientas:** si el modelo del chat no admite herramientas, el programa lo detecta y responde sin buscar.
 - **Límites de DuckDuckGo:** DuckDuckGo no ofrece una API oficial y aplica una verificación anti-bots si detecta muchas búsquedas seguidas. El programa espera al menos 3 segundos entre búsquedas y, si aparece la verificación, deja de consultar DuckDuckGo durante 2 minutos. En ese caso recurre a Brave Search si lo has configurado (ver abajo); si no, se lo indica al modelo, que responde con lo que sabe y avisa de que no pudo verificarlo. El bloqueo de DuckDuckGo puede durar más que esos 2 minutos.
-- **Historial:** en el chat, el contenido de las páginas leídas no se guarda en el historial; solo la respuesta del modelo y la lista de fuentes.
+- **Historial:** en el chat, el contenido de las páginas leídas no se guarda en el historial de la conversación (el que usa `/save`); solo la respuesta del modelo y la lista de fuentes. El contenido completo sí queda en el log de la sesión.
 
 ### Brave Search como alternativa (opcional)
 
@@ -369,16 +369,17 @@ src/
 ├── web_scraper.rs   # Lectura de páginas web, Wikipedia y búsqueda en DuckDuckGo
 ├── browser.rs       # Firefox sin ventana (WebDriver BiDi) para páginas con JavaScript
 ├── persistence.rs   # Guardado y carga de conversaciones
+├── chat_log.rs      # Log de la sesión (chat_logs/)
 ├── agent.rs         # Agentes: configuración y bucle de herramientas
 ├── tools.rs         # Herramientas y límites del workspace
 ├── vision.rs        # review_visual: renderizado y revisión con un modelo de visión
 ├── orchestrator.rs  # Planificación y ejecución de /project
 └── benchmark.rs     # Pruebas y recomendaciones de /set_agents
 agents.toml          # Configuración de agentes
-doc_input/           # Tus documentos para el RAG
-workspace/           # Archivos creados por los agentes
+doc_input/           # Tus documentos para el RAG (se crea con /load)
+workspace/           # Archivos creados por los agentes (se crea al usarlos)
 chat_logs/           # Logs de cada sesión
-conversaciones/      # Conversaciones guardadas
+conversaciones/      # Conversaciones guardadas (se crea al guardar)
 ```
 
 Para ejecutar los tests: `cargo test`.

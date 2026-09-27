@@ -11,6 +11,7 @@ use crate::ollama::{AgentMessage, FunctionCall, OllamaClient, ToolCall};
 use crate::tools::{self, Approver, Workspace, REVIEW_TOOL, WEB_SEARCH_TOOL};
 use crate::web_scraper::{execute_web_tool, is_web_tool, WebScraper};
 use crate::vision::{self, VisionConfig};
+use crate::chat_log;
 
 const MAX_STEPS: usize = 25;
 /// Cada revisión visual tarda 1-2 minutos en CPU y los modelos pequeños tienden a revisar sin fin
@@ -156,6 +157,7 @@ impl Agent {
         task: &str,
         vision_config: Option<&VisionConfig>,
         approver: &mut dyn Approver,
+        log_file: Option<&Path>,
     ) -> Result<String> {
         let tool_definitions = tools::definitions_for(&self.tools);
         let mut messages = vec![
@@ -192,7 +194,12 @@ impl Agent {
                 } else if let Some(refusal) = review_limit_reached(&mut reviews, &name, &arguments) {
                     refusal
                 } else if is_web_tool(&name) {
-                    execute_web_tool(&scraper, &name, &arguments).await
+                    let out = execute_web_tool(&scraper, &name, &arguments).await;
+                    // Guardar en el log de la sesión la página o los resultados completos
+                    if let Some(path) = log_file {
+                        let _ = chat_log::append(path, &format!("{} · {}", self.name, out.log_title), &out.log_content);
+                    }
+                    out.for_model
                 } else if name == REVIEW_TOOL {
                     let started = Instant::now();
                     let feedback = vision::review(client, vision_config, workspace, &arguments).await;

@@ -11,8 +11,9 @@ use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
 use crate::agent::{parse_text_tool_calls, Agent, AgentsConfig, load_config, parse_config, DEFAULT_AGENTS, split_agent_task, ConsoleApprover, AGENTS_FILE};
 use crate::tools::{self, Workspace, READ_WEBPAGE_TOOL, REVIEW_TOOL, WEB_SEARCH_TOOL};
-use crate::web_scraper::{execute_web_tool, is_web_tool};
+use crate::web_scraper::{execute_web_tool, is_web_tool, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
+use crate::chat_log;
 use crate::benchmark;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
@@ -78,16 +79,7 @@ impl ModelCLI {
     }
 
     fn append_to_log(&self, role: &str, content: &str) -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_file)?;
-
-        let timestamp = Local::now().format("%H:%M:%S");
-        writeln!(file, "[{}] {}:", timestamp, role)?;
-        writeln!(file, "{}", content)?;
-        writeln!(file, "---")?;
-        Ok(())
+        chat_log::append(&self.log_file, role, content)
     }
 
     pub async fn send_message(&mut self, user_input: String) -> Result<()> {
@@ -199,10 +191,11 @@ impl ModelCLI {
             for call in calls {
                 let name = call.function.name;
                 let args = call.function.arguments;
-                let output = if is_web_tool(&name) {
-                    execute_web_tool(&self.web_scraper, &name, &args).await
+                let (output, log_entry) = if is_web_tool(&name) {
+                    let out = execute_web_tool(&self.web_scraper, &name, &args).await;
+                    (out.for_model, Some((out.log_title, out.log_content)))
                 } else {
-                    format!("Error: la herramienta '{}' no está disponible en el chat", name)
+                    (format!("Error: la herramienta '{}' no está disponible en el chat", name), None)
                 };
                 let detail = args.get("query").or_else(|| args.get("url")).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 if name == READ_WEBPAGE_TOOL && !output.starts_with("Error") && !sources.contains(&detail) {
@@ -211,7 +204,10 @@ impl ModelCLI {
                 if output.starts_with("Error") {
                     println!("{}", format!("   ↳ {}", output.lines().next().unwrap_or("")).bright_red());
                 }
-                self.append_to_log(&format!("Herramienta {}", name), &detail)?;
+                // Guardar en el log la página o los resultados completos, para poder reutilizarlos
+                if let Some((title, content)) = log_entry {
+                    self.append_to_log(&title, &content)?;
+                }
                 request.push(AgentMessage::tool_result(&name, output));
             }
         };
@@ -238,7 +234,7 @@ impl ModelCLI {
     pub async fn process_web_url(&mut self, url: &str, question: Option<&str>) -> Result<()> {
         match self.web_scraper.fetch_url_text(url).await {
             Ok(content) => {
-                let max_len = 200000;
+                let max_len = MAX_LOGGED_PAGE_CHARS;
                 let trimmed_content = if content.chars().count() > max_len {
                     format!("{}... [texto truncado]", content.chars().take(max_len).collect::<String>())
                 } else {
@@ -284,7 +280,7 @@ impl ModelCLI {
         println!("{}", "   Te pediré confirmación antes de escribir archivos o ejecutar comandos.".bright_black());
         self.append_to_log(&format!("Usuario (/agent {})", agent.id), task)?;
 
-        let summary = agent.run(&self.client, &model, &workspace, task, config.vision.as_ref(), &mut ConsoleApprover::new()).await?;
+        let summary = agent.run(&self.client, &model, &workspace, task, config.vision.as_ref(), &mut ConsoleApprover::new(), Some(&self.log_file)).await?;
         println!("\n{} {}", format!("{}:", agent.name).bright_blue(), summary);
         self.append_to_log(&agent.name, &summary)?;
         Ok(())
@@ -347,7 +343,7 @@ impl ModelCLI {
         self.append_to_log("Usuario (/project)", input)?;
         let started = std::time::Instant::now();
         let mut approver = ConsoleApprover::new();
-        let outcomes = orchestrator::run_plan(&self.client, &config, &self.model, &workspace, description, &plan, &mut approver).await;
+        let outcomes = orchestrator::run_plan(&self.client, &config, &self.model, &workspace, description, &plan, &mut approver, Some(&self.log_file)).await;
 
         let completed = outcomes.iter().filter(|o| o.result.is_ok()).count();
         println!("\n{}", "=== RESULTADO DEL PROYECTO ===".bright_yellow());

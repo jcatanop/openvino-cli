@@ -9,6 +9,7 @@ mod orchestrator;
 mod vision;
 mod benchmark;
 mod browser;
+mod chat_log;
 
 use anyhow::Result;
 use std::io::{self, Write};

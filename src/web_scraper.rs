@@ -369,6 +369,8 @@ pub const WEB_SEARCH_TOOL: &str = "web_search";
 pub const READ_WEBPAGE_TOOL: &str = "read_webpage";
 const MAX_SEARCH_RESULTS: usize = 6;
 const MAX_PAGE_CHARS: usize = 12_000;
+/// Texto de una página que se guarda en el log de la sesión (el mismo límite que usa /web)
+pub const MAX_LOGGED_PAGE_CHARS: usize = 200_000;
 
 fn default_headers() -> reqwest::header::HeaderMap {
     use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
@@ -383,14 +385,30 @@ pub fn is_web_tool(name: &str) -> bool {
 }
 
 /// Ejecuta web_search o read_webpage. Los errores se devuelven como texto para el modelo.
-pub async fn execute_web_tool(scraper: &WebScraper, name: &str, args: &serde_json::Value) -> String {
+/// Resultado de una herramienta web: lo que recibe el modelo y lo que se guarda en el log.
+/// En el log la página se guarda completa (hasta MAX_LOGGED_PAGE_CHARS), igual que con /web,
+/// para poder reutilizar su contenido sin volver a descargarla.
+pub struct WebToolOutput {
+    pub for_model: String,
+    pub log_title: String,
+    pub log_content: String,
+}
+
+/// Ejecuta web_search o read_webpage. Los errores se devuelven como texto para el modelo.
+pub async fn execute_web_tool(scraper: &WebScraper, name: &str, args: &serde_json::Value) -> WebToolOutput {
     let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty());
+    let target = arg("query").or_else(|| arg("url")).unwrap_or("").to_string();
+    let mut log: Option<(String, String)> = None;
     let result = match name {
         WEB_SEARCH_TOOL => match arg("query") {
             Some(query) => {
                 println!("{}", format!("🔎 Buscando en internet: {}", query).bright_cyan());
                 scraper.search_web(query, MAX_SEARCH_RESULTS).await
-                    .map(|(results, engine)| format_search_results(query, engine, &results))
+                    .map(|(results, engine)| {
+                        let text = format_search_results(query, engine, &results);
+                        log = Some((format!("Búsqueda web ({})", engine), text.clone()));
+                        text
+                    })
                     .map_err(|e| if e.is::<SearchBlocked>() {
                         // Indicar al modelo qué hacer en lugar de reintentar la búsqueda
                         anyhow::anyhow!("{}. No vuelvas a llamar a web_search ahora. Si conoces la URL de la documentación \
@@ -403,14 +421,27 @@ pub async fn execute_web_tool(scraper: &WebScraper, name: &str, args: &serde_jso
         },
         READ_WEBPAGE_TOOL => match arg("url") {
             Some(url) => match check_public_url(url) {
-                Ok(()) => scraper.fetch_url_text(url).await.map(|text| truncate_page(url, &text)),
+                Ok(()) => scraper.fetch_url_text(url).await.map(|text| {
+                    let logged: String = text.chars().take(MAX_LOGGED_PAGE_CHARS).collect();
+                    log = Some(("Página web (read_webpage)".to_string(), format!("URL: {}\n\n{}", url, logged)));
+                    truncate_page(url, &text)
+                }),
                 Err(e) => Err(e),
             },
             None => Err(anyhow::anyhow!("Falta el argumento 'url'")),
         },
         _ => Err(anyhow::anyhow!("Herramienta web desconocida: '{}'", name)),
     };
-    result.unwrap_or_else(|e| format!("Error: {:#}", e))
+    match result {
+        Ok(for_model) => {
+            let (log_title, log_content) = log.unwrap_or_else(|| (format!("Herramienta {}", name), for_model.clone()));
+            WebToolOutput { for_model, log_title, log_content }
+        }
+        Err(e) => {
+            let for_model = format!("Error: {:#}", e);
+            WebToolOutput { log_title: format!("Herramienta {}", name), log_content: format!("{}\n{}", target, for_model), for_model }
+        }
+    }
 }
 
 fn format_search_results(query: &str, engine: &str, results: &[SearchResult]) -> String {
@@ -543,7 +574,7 @@ mod tests {
             return;
         }
         search_state().lock().unwrap().blocked_until = Some(Instant::now() + Duration::from_secs(60));
-        let output = execute_web_tool(&WebScraper::new(), WEB_SEARCH_TOOL, &serde_json::json!({ "query": "tokio" })).await;
+        let output = execute_web_tool(&WebScraper::new(), WEB_SEARCH_TOOL, &serde_json::json!({ "query": "tokio" })).await.for_model;
         search_state().lock().unwrap().blocked_until = None;
         assert!(output.starts_with("Error: DuckDuckGo está limitando"), "{}", output);
         assert!(output.contains("No vuelvas a llamar a web_search"));
@@ -580,6 +611,14 @@ mod tests {
     fn blocked_error_mentions_remaining_time() {
         assert!(SearchBlocked { remaining_secs: Some(42) }.to_string().ends_with("(quedan 42 s)"));
         assert!(!SearchBlocked { remaining_secs: None }.to_string().contains("quedan"));
+    }
+
+    #[tokio::test]
+    async fn logs_failed_tool_calls_with_their_target() {
+        let out = execute_web_tool(&WebScraper::new(), READ_WEBPAGE_TOOL, &serde_json::json!({ "url": "http://localhost:11434" })).await;
+        assert!(out.for_model.starts_with("Error"));
+        assert_eq!(out.log_title, "Herramienta read_webpage");
+        assert!(out.log_content.starts_with("http://localhost:11434\nError"));
     }
 
     #[test]
