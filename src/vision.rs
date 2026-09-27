@@ -64,10 +64,10 @@ async fn try_review(client: &OllamaClient, config: Option<&VisionConfig>, worksp
 }
 
 /// Archivo PNG temporal que se borra al salir de ámbito.
-struct TempPng(PathBuf);
+pub(crate) struct TempPng(PathBuf);
 
 impl TempPng {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -82,7 +82,7 @@ fn render_dir() -> PathBuf {
     std::env::temp_dir().join(format!("ollama-cli-render-{}", std::process::id()))
 }
 
-async fn render_to_png(path: &Path) -> Result<TempPng> {
+pub(crate) async fn render_to_png(path: &Path) -> Result<TempPng> {
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let dir = render_dir();
     std::fs::create_dir_all(&dir)?;
@@ -139,15 +139,15 @@ async fn run(program: &str, args: &[&str]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn workspace() -> Workspace {
-        let dir = std::env::temp_dir().join(format!("vision_test_{}", std::process::id()));
+    fn workspace(name: &str) -> Workspace {
+        let dir = std::env::temp_dir().join(format!("vision_test_{}_{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Workspace::new(dir).unwrap()
     }
 
     #[tokio::test]
     async fn renders_svg_with_inkscape() {
-        let ws = workspace();
+        let ws = workspace("render");
         let svg = ws.root().join("logo.svg");
         std::fs::write(&svg, r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#D35400"/></svg>"##).unwrap();
         let png = render_to_png(&svg).await.unwrap();
@@ -160,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_missing_config_and_bad_input() {
-        let ws = workspace();
+        let ws = workspace("config");
         let client = OllamaClient::new();
         let args = serde_json::json!({ "path": "logo.svg" });
         assert!(review(&client, None, &ws, &args).await.contains("[vision]"));
