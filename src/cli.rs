@@ -409,7 +409,10 @@ impl ModelCLI {
             print!("{}", "Modelos a evaluar (Enter = todos, o números separados por comas): ".bright_green());
             io::stdout().flush()?;
             let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
+            if io::stdin().read_line(&mut input)? == 0 {
+                println!();
+                anyhow::bail!("Calibración cancelada");
+            }
             match parse_index_list(&input, candidates.len()) {
                 Ok(indexes) => break indexes,
                 Err(e) => println!("{} {}", "❌".bright_red(), e),
@@ -451,7 +454,10 @@ impl ModelCLI {
                 print!("{}", format!("   Elige 1-{} ({}): ", ranked.len(), hint).bright_green());
                 io::stdout().flush()?;
                 let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
+                if io::stdin().read_line(&mut input)? == 0 {
+                    // Fin de la entrada: mantener el modelo actual
+                    input = "k".to_string();
+                }
                 match parse_role_choice(&input, ranked.len(), fit_count > 0) {
                     Some(choice) => break choice,
                     None => println!("{}", "   ❌ Opción no válida.".bright_red()),
@@ -879,7 +885,10 @@ pub async fn select_model(client: &OllamaClient) -> Result<String> {
         io::stdout().flush()?;
 
         let mut choice = String::new();
-        io::stdin().read_line(&mut choice)?;
+        if io::stdin().read_line(&mut choice)? == 0 {
+            // Fin de la entrada (Ctrl+D): salir en lugar de repetir el menú sin fin
+            choice = "s".to_string();
+        }
 
         match parse_model_choice(&choice, &models) {
             ModelChoice::Model(model) => {

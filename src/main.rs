@@ -41,7 +41,11 @@ async fn main() -> Result<()> {
     
     fn read_multiline_input() -> Result<String> {
         let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
+        // Fin de la entrada (Ctrl+D): salir en lugar de repetir el bucle sin fin
+        if io::stdin().read_line(&mut input)? == 0 {
+            println!();
+            return Ok("/exit".to_string());
+        }
         let input = input.trim();
         
         // Si comienza con """, leer hasta encontrar otro """
@@ -56,7 +60,9 @@ async fn main() -> Result<()> {
                 print!("... ");
                 io::stdout().flush()?;
                 let mut line = String::new();
-                io::stdin().read_line(&mut line)?;
+                if io::stdin().read_line(&mut line)? == 0 {
+                    break;
+                }
                 let line = line.trim();
                 
                 if line.ends_with("\"\"\"") {

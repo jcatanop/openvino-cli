@@ -300,7 +300,9 @@ impl Approver for ConsoleApprover {
             print!("{}", "   ¿Permitir? [s]í / [n]o / [t]odo lo que queda: ".bright_green());
             let _ = io::stdout().flush();
             let mut answer = String::new();
-            if io::stdin().read_line(&mut answer).is_err() {
+            // Error o fin de la entrada (Ctrl+D): no se permite la acción
+            if io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
+                println!();
                 return false;
             }
             match answer.trim().to_lowercase().as_str() {
