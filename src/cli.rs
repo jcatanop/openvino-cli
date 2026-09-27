@@ -343,9 +343,13 @@ impl ModelCLI {
                 let tag = if i == 0 && fit_count > 0 { "  ← recomendado".bright_green().to_string() } else { String::new() };
                 println!("   {}. {:<26} {}  {}{}", i + 1, report.model.name, marks, speed.bright_black(), tag);
             }
-            let default_hint = if fit_count > 0 { "Enter = recomendado" } else { "Enter = mantener el actual (ninguno supera las pruebas)" };
+            let hint = if fit_count > 0 {
+                "Enter = recomendado, k = mantener el actual"
+            } else {
+                "ninguno supera las pruebas; Enter o k = mantener el actual"
+            };
             let choice = loop {
-                print!("{}", format!("   Elige 1-{} ({}, k = mantener el actual): ", ranked.len(), default_hint).bright_green());
+                print!("{}", format!("   Elige 1-{} ({}): ", ranked.len(), hint).bright_green());
                 io::stdout().flush()?;
                 let mut input = String::new();
                 io::stdin().read_line(&mut input)?;
