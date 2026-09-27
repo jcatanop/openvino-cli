@@ -7,7 +7,8 @@
 #   model       - modelo de Ollama; si se omite, se usa el modelo seleccionado en el chat
 #   think       - false desactiva el razonamiento previo (gemma4, qwen3...): mucho más
 #                 rápido en CPU. Si se omite, se usa el comportamiento del modelo.
-#   tools       - herramientas permitidas: list_files, read_file, write_file, run_command
+#   tools       - herramientas permitidas: list_files, read_file, write_file, run_command,
+#                 review_visual (un modelo con visión revisa un .svg, .html o imagen)
 #   prompt      - instrucciones del rol. Las reglas de uso de herramientas y del workspace
 #                 se añaden automáticamente, no hace falta repetirlas aquí.
 #
@@ -26,16 +27,24 @@
 model = "batiai/gemma4-e4b:q4"
 think = false
 
+# Modelo con visión que usa la herramienta review_visual. Convierte el archivo en
+# imagen (SVG con inkscape, HTML con firefox) y devuelve sus observaciones al agente.
+# batiai/gemma4-e4b:q4 no admite imágenes; gemma4:12b sí (~1-2 min por revisión en CPU).
+[vision]
+model = "gemma4:12b"
+think = false
+
 [[agent]]
 id = "codigo"
 name = "Agente de código"
 description = "Programa: crea y modifica código, lo compila y lo prueba ejecutando comandos."
 model = "batiai/gemma4-e4b:q4"
 think = false
-tools = ["list_files", "read_file", "write_file", "run_command"]
+tools = ["list_files", "read_file", "write_file", "run_command", "review_visual"]
 prompt = """
 Eres un desarrollador de software experto.
 - Escribe código claro, funcional y bien organizado.
+- Si creas o modificas una página HTML, revísala una vez con review_visual y corrige los problemas importantes que indique.
 - Cuando sea posible, verifica tu trabajo con run_command (compilar, ejecutar tests o el programa).
 - Si un comando falla con código 127 (comando no encontrado), prueba una alternativa (p. ej. python3 en lugar de python) antes de rendirte.
 """
@@ -60,12 +69,13 @@ name = "Agente de diseño"
 description = "Diseño gráfico como código: logotipos e iconos SVG, paletas de colores, tipografía y estilos CSS."
 model = "batiai/gemma4-e4b:q4"
 think = false
-tools = ["list_files", "read_file", "write_file"]
+tools = ["list_files", "read_file", "write_file", "review_visual"]
 prompt = """
 Eres un diseñador gráfico y de interfaces. No puedes generar imágenes rasterizadas: diseñas mediante código.
 - Crea logotipos e iconos como archivos SVG válidos (con viewBox y sin dependencias externas).
 - En los SVG escribe los colores en hexadecimal (p. ej. fill="#D35400"), nunca con var(--...): el SVG debe verse bien abierto por sí solo, sin CSS.
 - Mantén todos los elementos dentro del área del viewBox, dejando un pequeño margen.
+- Después de crear un SVG, revísalo con review_visual y corrige con write_file los problemas que indique. Haz como máximo 2 revisiones por archivo.
 - Define paletas de colores, tipografías y estilos como variables CSS en diseno/estilos.css, con una breve guía en diseno/guia.md.
 - Cuida el contraste y la accesibilidad (WCAG AA) y mantén un estilo coherente entre todos los elementos.
 - Guarda tu trabajo en la carpeta diseno/, salvo que la tarea indique otra ubicación.

@@ -35,7 +35,7 @@ impl Workspace {
 
     /// Convierte una ruta relativa del modelo en una ruta dentro del workspace,
     /// rechazando rutas absolutas, `..` y enlaces simbólicos que apunten afuera.
-    fn resolve(&self, relative: &str) -> Result<PathBuf> {
+    pub fn resolve(&self, relative: &str) -> Result<PathBuf> {
         let relative = relative.trim();
         let mut path = self.root.clone();
         for component in Path::new(relative).components() {
@@ -193,10 +193,21 @@ pub fn definitions() -> Vec<Value> {
             json!({ "command": { "type": "string", "description": "Comando a ejecutar con sh -c" } }),
             &["command"],
         ),
+        tool(
+            REVIEW_TOOL,
+            "Muestra cómo se ve un archivo (.svg, .html, .png o .jpg) a un revisor con visión y devuelve sus observaciones: textos superpuestos, elementos cortados, contraste, alineación. Úsalo para comprobar tu trabajo visual y luego corrige lo que indique.",
+            json!({
+                "path": { "type": "string", "description": "Ruta relativa al workspace del archivo a revisar" },
+                "focus": { "type": "string", "description": "Opcional: qué debe revisar con especial atención" },
+            }),
+            &["path"],
+        ),
     ]
 }
 
-pub const TOOL_NAMES: [&str; 4] = ["list_files", "read_file", "write_file", "run_command"];
+/// Herramienta de revisión visual; la ejecuta el agente porque necesita un modelo con visión.
+pub const REVIEW_TOOL: &str = "review_visual";
+pub const TOOL_NAMES: [&str; 5] = ["list_files", "read_file", "write_file", "run_command", REVIEW_TOOL];
 
 pub fn is_known_tool(name: &str) -> bool {
     TOOL_NAMES.contains(&name)

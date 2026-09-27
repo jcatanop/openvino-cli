@@ -6,6 +6,7 @@ mod cli;
 mod tools;
 mod agent;
 mod orchestrator;
+mod vision;
 
 use anyhow::Result;
 use std::io::{self, Write};

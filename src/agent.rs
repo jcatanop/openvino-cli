@@ -8,7 +8,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::ollama::{AgentMessage, FunctionCall, OllamaClient, ToolCall};
-use crate::tools::{self, Approver, Workspace};
+use crate::tools::{self, Approver, Workspace, REVIEW_TOOL};
+use crate::vision::{self, VisionConfig};
 
 const MAX_STEPS: usize = 25;
 pub const AGENTS_FILE: &str = "./agents.toml";
@@ -30,6 +31,8 @@ Reglas:
 pub struct AgentsConfig {
     #[serde(default)]
     pub orchestrator: OrchestratorConfig,
+    /// Modelo con visión para la herramienta review_visual
+    pub vision: Option<VisionConfig>,
     #[serde(rename = "agent", default)]
     pub agents: Vec<Agent>,
 }
@@ -117,6 +120,7 @@ impl Agent {
         model: &str,
         workspace: &Workspace,
         task: &str,
+        vision_config: Option<&VisionConfig>,
         approver: &mut dyn Approver,
     ) -> Result<String> {
         let tool_definitions = tools::definitions_for(&self.tools);
@@ -147,10 +151,15 @@ impl Agent {
                 let FunctionCall { name, arguments } = call.function;
                 println!("{}", format!("🔧 {}({})", name, summarize_args(&arguments)).bright_cyan());
                 // El modelo puede intentar usar herramientas que no se le ofrecieron
-                let output = if self.tools.contains(&name) {
-                    workspace.execute(&name, &arguments, approver).await
-                } else {
+                let output = if !self.tools.contains(&name) {
                     format!("Error: no tienes permiso para usar '{}'. Herramientas disponibles: {}", name, self.tools.join(", "))
+                } else if name == REVIEW_TOOL {
+                    let started = Instant::now();
+                    let feedback = vision::review(client, vision_config, workspace, &arguments).await;
+                    println!("{}", format!("   ({} s) {}", started.elapsed().as_secs(), feedback.trim()).bright_magenta());
+                    feedback
+                } else {
+                    workspace.execute(&name, &arguments, approver).await
                 };
                 let first_line = output.lines().next().unwrap_or("");
                 println!("{}", format!("   ↳ {}", first_line.chars().take(120).collect::<String>()).bright_black());

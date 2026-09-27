@@ -9,8 +9,8 @@ use crate::ollama::{OllamaClient, ChatRequest, Message, ModelInfo};
 use crate::rag::RAGSystem;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
-use crate::agent::{load_config, split_agent_task, ConsoleApprover, AGENTS_FILE};
-use crate::tools::Workspace;
+use crate::agent::{Agent, AgentsConfig, load_config, split_agent_task, ConsoleApprover, AGENTS_FILE};
+use crate::tools::{Workspace, REVIEW_TOOL};
 use crate::orchestrator;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
@@ -193,20 +193,21 @@ impl ModelCLI {
 
     /// Ejecuta "/agente [id] <tarea>" con el agente indicado (o el primero de agents.toml).
     pub async fn run_agent(&mut self, input: &str) -> Result<()> {
-        let agents = load_config(Path::new(AGENTS_FILE))?.agents;
-        let (agent, task) = split_agent_task(&agents, input);
+        let config = load_config(Path::new(AGENTS_FILE))?;
+        let (agent, task) = split_agent_task(&config.agents, input);
         if task.is_empty() {
             anyhow::bail!("Falta la tarea. Uso: /agente {} <tarea>", agent.id);
         }
         let model = agent.model.clone().unwrap_or_else(|| self.model.clone());
         self.ensure_model_installed(&model, &agent.name).await?;
+        self.ensure_vision_installed(&config, std::slice::from_ref(agent)).await?;
 
         let workspace = Workspace::new(WORKSPACE_DIR)?;
         println!("{}", format!("🤖 {} con {} en {}", agent.name, model, workspace.root().display()).bright_green());
         println!("{}", "   Te pediré confirmación antes de escribir archivos o ejecutar comandos.".bright_black());
         self.append_to_log(&format!("Usuario (/agente {})", agent.id), task)?;
 
-        let summary = agent.run(&self.client, &model, &workspace, task, &mut ConsoleApprover::new()).await?;
+        let summary = agent.run(&self.client, &model, &workspace, task, config.vision.as_ref(), &mut ConsoleApprover::new()).await?;
         println!("\n{} {}", format!("{}:", agent.name).bright_blue(), summary);
         self.append_to_log(&agent.name, &summary)?;
         Ok(())
@@ -230,6 +231,8 @@ impl ModelCLI {
             let model = agent.model.clone().unwrap_or_else(|| self.model.clone());
             self.ensure_model_installed(&model, &agent.name).await?;
         }
+        let planned: Vec<Agent> = config.agents.iter().filter(|a| plan.tasks.iter().any(|t| t.agent == a.id)).cloned().collect();
+        self.ensure_vision_installed(&config, &planned).await?;
 
         let project_dir = Path::new(WORKSPACE_DIR).join(&plan.folder);
         if project_dir.exists() {
@@ -259,6 +262,17 @@ impl ModelCLI {
         println!("\n{} {}\n{}", "📁 Archivos en".bright_yellow(), workspace.root().display(), files.bright_white());
         self.append_to_log("Orquestador", &format!("{}\nArchivos:\n{}", report, files))?;
         Ok(())
+    }
+
+    /// Si algún agente puede usar review_visual, su modelo con visión debe estar instalado.
+    async fn ensure_vision_installed(&self, config: &AgentsConfig, agents: &[Agent]) -> Result<()> {
+        if !agents.iter().any(|a| a.tools.iter().any(|t| t == REVIEW_TOOL)) {
+            return Ok(());
+        }
+        match config.vision.as_ref().and_then(|v| v.model.as_deref()) {
+            Some(model) => self.ensure_model_installed(model, "revisor visual").await,
+            None => anyhow::bail!("Un agente usa {} pero falta la sección [vision] con un modelo en {}", REVIEW_TOOL, AGENTS_FILE),
+        }
     }
 
     async fn ensure_model_installed(&self, model: &str, role: &str) -> Result<()> {

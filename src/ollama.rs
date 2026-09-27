@@ -31,6 +31,9 @@ pub struct AgentMessage {
     /// En los mensajes con rol "tool": nombre de la herramienta cuyo resultado se devuelve
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Imágenes en base64 para los modelos con visión
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl AgentMessage {

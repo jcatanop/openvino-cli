@@ -194,7 +194,7 @@ pub async fn run_plan(
         println!("{}", task.task.bright_white());
 
         let briefing = task_briefing(description, plan, i, &outcomes, &config.agents);
-        let result = agent.run(client, model, workspace, &briefing, approver).await;
+        let result = agent.run(client, model, workspace, &briefing, config.vision.as_ref(), approver).await;
         match &result {
             Ok(summary) => println!("{} {}", "✅".bright_green(), summary.trim()),
             Err(e) => println!("{} {:#}", "❌ La tarea falló:".bright_red(), e),
