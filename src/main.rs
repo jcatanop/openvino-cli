@@ -8,6 +8,7 @@ mod agent;
 mod orchestrator;
 mod vision;
 mod benchmark;
+mod browser;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -19,6 +20,7 @@ use ollama::OllamaClient;
 #[tokio::main]
 async fn main() -> Result<()> {
     show_welcome_banner();
+    browser::remove_stale_temp_dirs();
 
     let client = OllamaClient::new();
     match client.check_connection().await {
@@ -279,7 +281,9 @@ async fn main() -> Result<()> {
             }
         }
     }
-    
+
+    // Cerrar el Firefox que se haya abierto para leer páginas con JavaScript
+    browser::shutdown().await;
     Ok(())
 }
 

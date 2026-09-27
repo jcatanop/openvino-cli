@@ -30,7 +30,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 | [Ollama](https://ollama.com) corriendo en `http://localhost:11434` | Ejecutar los modelos | Sí |
 | Al menos un modelo de chat (`ollama pull llama3.1:8b`, por ejemplo) | Chatear | Sí |
 | `inkscape` | Revisión visual de SVG (`review_visual`) y prueba de visión de `/set_agents` | No |
-| `firefox` | Revisión visual de páginas HTML (`review_visual`) | No |
+| `firefox` (versión 129 o posterior) | Leer páginas que generan su contenido con JavaScript, y revisión visual de páginas HTML (`review_visual`) | No |
 | `python3` | Prueba de código de `/set_agents` | No |
 
 Los agentes necesitan modelos que admitan **herramientas** (tool calling) y la revisión visual un modelo con **visión**. `/set_agents` comprueba ambas cosas por ti.
@@ -117,7 +117,20 @@ La búsqueda compara **palabras**, no significados (TF-IDF). Por eso funciona me
 - `/web https://ejemplo.com | ¿Qué dice sobre los precios?` responde la pregunta usando solo el contenido de la página.
 - `/wiki inteligencia artificial` busca el artículo en Wikipedia en español y responde con su resumen.
 
-Las páginas que generan su contenido con JavaScript no se pueden leer, porque el programa no ejecuta JavaScript.
+### Páginas con JavaScript
+
+Muchas páginas generan su contenido con JavaScript (por ejemplo, crates.io) y al descargarlas directamente casi no tienen texto. Cuando el programa lo detecta, abre la página con **Firefox sin ventana**, deja que se ejecute su JavaScript y lee el texto final:
+
+```
+🌐 Accediendo a: https://crates.io/crates/tokio
+🦊 La página parece necesitar JavaScript: abriéndola con Firefox...
+✅ Texto con JavaScript: 7378 caracteres (4 s)
+```
+
+- **Cuándo se usa:** solo si la descarga directa obtiene muy poco texto o la página pide activar JavaScript. Las páginas normales, como la documentación de docs.rs, se leen sin abrir Firefox.
+- **Dónde:** en `/web` y en la herramienta `read_webpage` (chat y agentes).
+- **Firefox:** se controla con WebDriver BiDi, que viene incluido en Firefox 129 o posterior, así que no hay que instalar nada más. Usa un perfil propio, separado del tuyo, se arranca la primera vez que hace falta y se reutiliza. Se cierra tras 5 minutos sin uso y al salir del programa; también si el programa se cierra de forma abrupta.
+- **Coste:** mientras está abierto, Firefox ocupa unos cientos de MB de memoria. Leer una página con JavaScript tarda unos 4-5 segundos.
 
 ## Búsqueda en internet automática
 
@@ -316,6 +329,7 @@ src/
 ├── ollama.rs        # Cliente de la API de Ollama (chat, herramientas, métricas)
 ├── rag.rs           # Carga de documentos y búsqueda TF-IDF
 ├── web_scraper.rs   # Lectura de páginas web, Wikipedia y búsqueda en DuckDuckGo
+├── browser.rs       # Firefox sin ventana (WebDriver BiDi) para páginas con JavaScript
 ├── persistence.rs   # Guardado y carga de conversaciones
 ├── agent.rs         # Agentes: configuración y bucle de herramientas
 ├── tools.rs         # Herramientas y límites del workspace
@@ -336,6 +350,6 @@ Para ejecutar los tests: `cargo test`.
 - **Proyectos grandes:** al continuar un proyecto, el orquestador ve solo el inicio de cada archivo (unos 12.000 caracteres en total), así que en proyectos con muchos archivos puede no ver todo el contexto.
 - **Calidad con modelos pequeños:** en CPU conviene usar modelos pequeños, que a veces ignoran instrucciones o producen diseños sencillos. La revisión visual ayuda, pero no lo resuelve del todo.
 - **RAG por palabras:** la búsqueda no entiende sinónimos ni otros idiomas.
-- **Páginas con JavaScript:** `/web` y `read_webpage` no pueden leerlas (por ejemplo, crates.io); la documentación estática como docs.rs sí funciona.
+- **Páginas con JavaScript:** se leen con Firefox si está instalado; sin Firefox, esas páginas devuelven poco o ningún texto. Las páginas que requieren iniciar sesión o resolver un captcha no se pueden leer.
 - **Búsqueda web:** depende de que DuckDuckGo no bloquee las consultas; con muchas búsquedas seguidas puede bloquearlas durante un rato.
 - **Ejecución secuencial:** los agentes trabajan uno tras otro, no en paralelo.

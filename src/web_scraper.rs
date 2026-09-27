@@ -1,4 +1,5 @@
 use anyhow::Result;
+use crate::browser;
 use reqwest::Client;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -15,6 +16,8 @@ impl WebScraper {
         Self {
             client: Client::builder()
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                // Algunos sitios (p. ej. crates.io) responden 404 si la petición no acepta HTML
+                .default_headers(default_headers())
                 .build()
                 .expect("Error creando cliente HTTP"),
         }
@@ -30,14 +33,28 @@ impl WebScraper {
         }
         
         let html_content = response.text().await?;
-        let extracted_text = self.extract_clean_text_robust(&html_content);
+        let mut extracted_text = self.extract_clean_text_robust(&html_content);
         
         if extracted_text.is_empty() || extracted_text.len() < 100 {
             println!("{}", "⚠️ Extracción estándar limitada, usando método alternativo...".bright_yellow());
             let cleaned = self.extract_text_simple(&html_content);
             if cleaned.len() > extracted_text.len() {
                 println!("{}", format!("✅ Método alternativo: {} caracteres", cleaned.len()).bright_green());
-                return Ok(cleaned);
+                extracted_text = cleaned;
+            }
+        }
+
+        // Páginas que generan su contenido con JavaScript: abrirlas con Firefox sin ventana
+        if browser::needs_javascript(&html_content, &extracted_text) {
+            println!("{}", "🦊 La página parece necesitar JavaScript: abriéndola con Firefox...".bright_cyan());
+            let started = std::time::Instant::now();
+            match browser::render_page_text(url).await {
+                Ok(rendered) if rendered.chars().count() > extracted_text.chars().count() => {
+                    println!("{}", format!("✅ Texto con JavaScript: {} caracteres ({} s)", rendered.chars().count(), started.elapsed().as_secs()).bright_green());
+                    return Ok(rendered);
+                }
+                Ok(_) => println!("{}", "   Firefox no obtuvo más texto; se usa el de la descarga directa.".bright_black()),
+                Err(e) => println!("{}", format!("⚠️ No se pudo renderizar con Firefox: {:#}", e).bright_yellow()),
             }
         }
         
@@ -227,6 +244,14 @@ pub const WEB_SEARCH_TOOL: &str = "web_search";
 pub const READ_WEBPAGE_TOOL: &str = "read_webpage";
 const MAX_SEARCH_RESULTS: usize = 6;
 const MAX_PAGE_CHARS: usize = 12_000;
+
+fn default_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"));
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("es,en;q=0.8"));
+    headers
+}
 
 pub fn is_web_tool(name: &str) -> bool {
     name == WEB_SEARCH_TOOL || name == READ_WEBPAGE_TOOL
