@@ -17,6 +17,19 @@ use crate::chat_log;
 use crate::benchmark;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
+/// Fragmentos de documentos que recibe el modelo en modo /RAG_only
+const RAG_ONLY_FRAGMENTS: usize = 5;
+const RAG_ONLY_NOT_FOUND: &str = "No encontré esa información en los documentos proporcionados.";
+const RAG_ONLY_NO_WEB: &str = "🔒 El modo solo documentos (/RAG_only) está activado: no se consulta internet. Desactívalo con /RAG_only off.";
+const RAG_ONLY_PROMPT: &str = "Respondes preguntas usando EXCLUSIVAMENTE los fragmentos de documentos que acompañan a cada pregunta.
+Reglas estrictas:
+- Usa solo la información que aparece en los fragmentos. No uses tu conocimiento propio ni información externa.
+- No supongas, no deduzcas más allá de lo escrito y no completes datos que no estén en los fragmentos.
+- Si los fragmentos no contienen la respuesta, o solo la contienen en parte, dilo claramente: \
+responde 'No encontré esa información en los documentos proporcionados.' o indica qué parte no aparece.
+- Indica de qué documento sale cada dato.
+- Responde en el idioma de la pregunta, aunque los documentos estén en otro idioma.";
+
 /// Rondas de herramientas (biblioteca y web) como máximo antes de pedir al modelo que responda
 const MAX_CHAT_TOOL_ROUNDS: usize = 4;
 
@@ -36,6 +49,8 @@ pub struct ModelCLI {
     conversation_manager: ConversationManager,
     /// Modelos que rechazaron las herramientas en esta sesión (no se les vuelven a ofrecer)
     models_without_tools: HashSet<String>,
+    /// Modo /RAG_only: responder solo con los documentos de doc_input
+    rag_only: bool,
 }
 
 impl ModelCLI {
@@ -79,6 +94,7 @@ impl ModelCLI {
             web_scraper: WebScraper::new(),
             conversation_manager: ConversationManager::new(),
             models_without_tools: HashSet::new(),
+            rag_only: false,
         }
     }
 
@@ -88,6 +104,9 @@ impl ModelCLI {
 
     pub async fn send_message(&mut self, user_input: String) -> Result<()> {
         self.append_to_log("Usuario", &user_input)?;
+        if self.rag_only {
+            return self.answer_from_documents_only(user_input).await;
+        }
 
         // Con modelos que admiten herramientas, el modelo consulta la biblioteca con search_library
         // cuando lo necesita. Con los que no, se busca antes de cada mensaje, como antes.
@@ -140,6 +159,90 @@ impl ModelCLI {
         Ok(())
     }
 
+    pub fn rag_only(&self) -> bool {
+        self.rag_only
+    }
+
+    /// "/RAG_only [on|off]": activa o desactiva el modo de respuesta solo con los documentos.
+    pub fn set_rag_only(&mut self, argument: &str) {
+        let Some(enabled) = parse_toggle(argument, self.rag_only) else {
+            println!("{}", "Uso: /RAG_only [on|off]  (sin argumento, cambia el estado actual)".bright_yellow());
+            return;
+        };
+        self.rag_only = enabled;
+        if !enabled {
+            println!("{}", "🔓 Modo solo documentos DESACTIVADO: el modelo vuelve a usar su conocimiento, la biblioteca y la web.".bright_green());
+            let _ = self.append_to_log("Sistema", "Modo /RAG_only desactivado");
+            return;
+        }
+        println!("{}", "🔒 Modo solo documentos ACTIVADO".bright_green());
+        println!("{}", "   Las respuestas se basan solo en tus documentos de doc_input: sin conocimiento propio del modelo,".bright_black());
+        println!("{}", "   sin internet y sin las páginas web guardadas. Si no está en los documentos, lo dirá.".bright_black());
+        let documents = library::global().document_count();
+        if documents == 0 {
+            println!("{}", "⚠️  No hay documentos en la biblioteca. Copia tus archivos en doc_input y ejecuta /load.".bright_yellow());
+        } else {
+            println!("{}", format!("   Documentos disponibles: {}", documents).bright_black());
+        }
+        let _ = self.append_to_log("Sistema", "Modo /RAG_only activado");
+    }
+
+    /// Respuesta en modo /RAG_only: se buscan fragmentos solo en los documentos de doc_input y el
+    /// modelo responde únicamente con ellos. Si no se encuentra nada, no se consulta al modelo.
+    async fn answer_from_documents_only(&mut self, question: String) -> Result<()> {
+        let fragments = library::global().search_documents(&question, RAG_ONLY_FRAGMENTS);
+        let answer = if fragments.is_empty() {
+            // Sin fragmentos no hay nada en qué basarse: responder sin el modelo evita que adivine
+            println!("{} {}", format!("{}:", self.model).bright_blue(), RAG_ONLY_NOT_FOUND);
+            println!("{}", "   (No se encontraron fragmentos relacionados. Prueba con los términos que usa el documento; /search <término> ayuda a encontrarlos.)".bright_black());
+            RAG_ONLY_NOT_FOUND.to_string()
+        } else {
+            let mut sources: Vec<String> = Vec::new();
+            let mut context = String::new();
+            for (i, (chunk, _)) in fragments.iter().enumerate() {
+                context.push_str(&format!("[Fragmento {} · {}]\n{}\n\n", i + 1, chunk.source, chunk.text.trim()));
+                if !sources.contains(&chunk.source) {
+                    sources.push(chunk.source.clone());
+                }
+            }
+            println!("{}", format!("📄 Fragmentos de: {}", sources.join(", ")).bright_black());
+            println!("{}", format!("\n🤖 {} está pensando...", self.model).bright_green());
+
+            // Historial previo (preguntas y respuestas), y la pregunta actual con sus fragmentos
+            let mut messages = vec![AgentMessage::new("system", RAG_ONLY_PROMPT)];
+            messages.extend(self.messages.iter().map(|m| AgentMessage::new(&m.role, &m.content)));
+            messages.push(AgentMessage::new("user", format!(
+                "FRAGMENTOS DE LOS DOCUMENTOS:\n\n{}PREGUNTA: {}", context, question
+            )));
+
+            let label = format!("{}:", self.model).bright_blue().to_string();
+            let mut header_shown = false;
+            let options = serde_json::json!({ "temperature": 0 });
+            let reply = self.client.chat_stream(&self.model, &messages, &[], Some(&options), |text| {
+                if !header_shown {
+                    print!("{} ", label);
+                    header_shown = true;
+                }
+                print!("{}", text);
+                let _ = io::stdout().flush();
+            }).await?;
+            println!();
+            // Si el modelo no encontró la respuesta en los fragmentos, no hay fuentes que citar
+            if reply.content.trim_start().to_lowercase().starts_with("no encontré") {
+                reply.content.trim_end().to_string()
+            } else {
+                let sources_text = format!("Fuentes: {}", sources.join(", "));
+                println!("{}", sources_text.bright_black());
+                format!("{}\n\n{}", reply.content.trim_end(), sources_text)
+            }
+        };
+
+        self.messages.push(Message { role: "user".to_string(), content: question });
+        self.append_to_log(&format!("{} (solo documentos)", self.model), &answer)?;
+        self.messages.push(Message { role: "assistant".to_string(), content: answer });
+        Ok(())
+    }
+
     /// Obtiene la respuesta del modelo al historial actual, mostrándola a medida que llega.
     /// Si el modelo admite herramientas, puede consultar la biblioteca y (si está activado)
     /// buscar en internet y leer páginas antes de responder; las fuentes se añaden al final.
@@ -160,7 +263,7 @@ impl ModelCLI {
 
             let label = format!("{}:", self.model).bright_blue().to_string();
             let mut header_shown = false;
-            let result = self.client.chat_stream(&self.model, &messages, &offered, |text| {
+            let result = self.client.chat_stream(&self.model, &messages, &offered, None, |text| {
                 if !header_shown {
                     print!("{} ", label);
                     header_shown = true;
@@ -316,6 +419,10 @@ impl ModelCLI {
     }
 
     pub async fn process_web_url(&mut self, url: &str, question: Option<&str>) -> Result<()> {
+        if self.rag_only {
+            println!("{}", RAG_ONLY_NO_WEB.bright_yellow());
+            return Ok(());
+        }
         // Usa la copia de la biblioteca si existe (para actualizarla: /refresh <url>)
         match read_page(&self.web_scraper, url, false).await {
             Ok(page) => {
@@ -612,6 +719,10 @@ impl ModelCLI {
     }
 
     pub async fn search_wikipedia(&mut self, query: &str) -> Result<()> {
+        if self.rag_only {
+            println!("{}", RAG_ONLY_NO_WEB.bright_yellow());
+            return Ok(());
+        }
         match self.web_scraper.search_wikipedia(query).await {
             Ok(content) => {
                 let prompt = format!(
@@ -644,6 +755,7 @@ impl ModelCLI {
         println!("{}  - El orquestador reparte un proyecto nuevo entre los agentes", "/project <descripción>".bright_cyan());
         println!("{}  - Continuar un proyecto existente de ./workspace", "/project <carpeta>: <cambios>".bright_cyan());
         println!("{}  - Probar los modelos locales y asignarlos a cada rol", "/set_agents".bright_cyan());
+        println!("{}  - Responder solo con los documentos de doc_input", "/RAG_only [on|off]".bright_cyan());
         println!("{}  - Ver la biblioteca (documentos y páginas guardadas)", "/library".bright_cyan());
         println!("{}  - Quitar una entrada de la biblioteca", "/library remove <url o ruta>".bright_cyan());
         println!("{}  - Volver a descargar una página de la biblioteca", "/refresh <url>".bright_cyan());
@@ -910,6 +1022,16 @@ fn chat_system_prompt(offered: &[serde_json::Value]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
+/// "on"/"off" (o sí/no, 1/0) fijan el estado; vacío lo invierte. None si no se entiende.
+fn parse_toggle(argument: &str, current: bool) -> Option<bool> {
+    match argument.trim().to_lowercase().as_str() {
+        "" => Some(!current),
+        "on" | "si" | "sí" | "1" | "true" => Some(true),
+        "off" | "no" | "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 fn ask_yes_no(question: &str) -> bool {
     loop {
         print!("{} ", format!("{} [s/n]:", question).bright_green());
@@ -1053,6 +1175,15 @@ mod tests {
         ["gemma4:12b", "llama3.1:8b"].iter()
             .map(|n| ModelInfo { name: n.to_string(), parameter_size: None, size_bytes: 0, is_remote: false, capabilities: vec![] })
             .collect()
+    }
+
+    #[test]
+    fn parses_toggle_arguments() {
+        assert_eq!(parse_toggle("", false), Some(true));
+        assert_eq!(parse_toggle(" ", true), Some(false));
+        assert_eq!(parse_toggle("ON", false), Some(true));
+        assert_eq!(parse_toggle("off", true), Some(false));
+        assert_eq!(parse_toggle("quizás", true), None);
     }
 
     #[test]

@@ -186,11 +186,16 @@ impl OllamaClient {
         model: &str,
         messages: &[AgentMessage],
         tools: &[serde_json::Value],
+        options: Option<&serde_json::Value>,
         mut on_text: impl FnMut(&str),
     ) -> anyhow::Result<AgentMessage> {
         let mut body = serde_json::json!({ "model": model, "messages": messages, "stream": true });
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
+        }
+        // Opciones de generación de Ollama, p. ej. {"temperature": 0}
+        if let Some(options) = options {
+            body["options"] = options.clone();
         }
         let response = self.client.post(&self.api_url).json(&body).send().await?;
         let status = response.status();

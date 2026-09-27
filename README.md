@@ -77,6 +77,7 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/library` | Muestra los documentos y páginas guardados en la biblioteca |
 | `/library remove <url o ruta>` | Quita una entrada de la biblioteca |
 | `/refresh <url>` | Vuelve a descargar una página guardada |
+| `/RAG_only [on\|off]` | Responder solo con los documentos de `doc_input`, sin conocimiento propio ni internet |
 | `/search <término>` | Busca en la biblioteca (para depurar) |
 | `/debug` | Diagnóstico del índice: fuentes, vocabulario y fragmentos |
 | **Web** | |
@@ -138,6 +139,29 @@ La **biblioteca** (`library/`) guarda el texto de tus documentos y de todas las 
 La búsqueda compara **palabras**, no significados (TF-IDF). Por eso funciona mejor con términos que aparecen en el documento y en su mismo idioma: una pregunta en español sobre un documento en francés encontrará pocos resultados. Para documentación técnica suele funcionar bien, porque los nombres de funciones y términos coinciden.
 
 Para empezar de cero, borra la carpeta `library/`.
+
+### Modo solo documentos: /RAG_only
+
+Con `/RAG_only` el modelo responde **únicamente con lo que dicen tus documentos de `doc_input`**: sin su conocimiento propio, sin buscar en internet y sin las páginas web guardadas en la biblioteca. Si la respuesta no está en los documentos, lo dice en lugar de adivinar.
+
+```
+Tú > /RAG_only
+🔒 Modo solo documentos ACTIVADO
+Tú (solo documentos) > ¿Qué objetivo de satisfacción de clientes tiene AppOX?
+📄 Fragmentos de: doc_input/Poltique de la qualité.pdf
+batiai/gemma4-e4b:q4: ...alcanzar una tasa de satisfacción cliente ≥ 90 % para finales de 2026...
+Fuentes: doc_input/Poltique de la qualité.pdf
+Tú (solo documentos) > ¿Cuál es la capital de Francia?
+batiai/gemma4-e4b:q4: No encontré esa información en los documentos proporcionados.
+```
+
+- `/RAG_only` cambia el estado; `/RAG_only on` y `/RAG_only off` lo fijan. Mientras está activo, la entrada muestra `Tú (solo documentos) >`.
+- **Cómo lo garantiza:** antes de cada pregunta, el programa busca en tus documentos y le pasa al modelo solo esos fragmentos, con instrucciones estrictas y temperatura 0 (la configuración que menos inventa). El modelo no recibe herramientas, así que no puede buscar en otro sitio.
+- **Si la búsqueda no encuentra nada,** el programa responde "No encontré esa información en los documentos proporcionados" **sin consultar al modelo**, así que no puede inventar una respuesta.
+- **Cita las fuentes:** cada respuesta indica de qué documento sale la información.
+- `/web` y `/wiki` quedan bloqueados mientras el modo está activo.
+- El modo afecta al chat; `/agent` y `/project` siguen funcionando como siempre. No se recuerda entre sesiones: el programa siempre arranca con el modo desactivado.
+- La búsqueda es por palabras: usa en tus preguntas los términos que aparecen en el documento. Si un documento está en otro idioma, puedes mezclar términos de ese idioma (por ejemplo, "¿qué dice sobre la *satisfaction des clients*?"). `/search <término>` ayuda a ver qué encuentra.
 
 ## Web y Wikipedia
 

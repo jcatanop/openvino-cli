@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use walkdir::WalkDir;
 
-use crate::rag::{extract_document_text, RAGSystem};
+use crate::rag::{extract_document_text, DocumentChunk, RAGSystem};
 
 pub const LIBRARY_DIR: &str = "./library";
 pub const SEARCH_LIBRARY_TOOL: &str = "search_library";
@@ -260,6 +260,22 @@ impl Library {
         (text, sources)
     }
 
+    /// Busca solo en los documentos de doc_input, sin las páginas web guardadas (modo /RAG_only).
+    pub fn search_documents(&self, query: &str, top_k: usize) -> Vec<(DocumentChunk, f64)> {
+        let documents: Vec<&str> = self.entries.iter()
+            .filter(|e| e.kind == EntryKind::Document)
+            .map(|e| e.source.as_str())
+            .collect();
+        self.index.search_quiet(query, usize::MAX).into_iter()
+            .filter(|(chunk, _)| documents.contains(&chunk.source.as_str()))
+            .take(top_k)
+            .collect()
+    }
+
+    pub fn document_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.kind == EntryKind::Document).count()
+    }
+
     /// Instrucciones e índice de la biblioteca para el prompt del modelo (vacío si no hay nada).
     pub fn prompt_section(&self) -> Option<String> {
         (!self.is_empty()).then(|| format!("{}\n{}", LIBRARY_PROMPT, self.overview()))
@@ -381,6 +397,19 @@ mod tests {
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!(report.removed.len(), 1);
         assert!(library.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_search_ignores_saved_web_pages() {
+        let dir = temp_dir("docs_only");
+        let mut library = Library::open(&dir).unwrap();
+        library.upsert(EntryKind::Web, "https://ejemplo.com", "web", "La garantía dura dos años según la web", "").unwrap();
+        library.upsert(EntryKind::Document, "doc_input/manual.md", "manual", "La garantía del producto dura un año", "x").unwrap();
+        let results = library.search_documents("garantía", 5);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0.source, "doc_input/manual.md");
+        assert_eq!(library.document_count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

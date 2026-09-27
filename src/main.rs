@@ -91,7 +91,8 @@ async fn main() -> Result<()> {
     }
 
     loop {
-        print!("\n{} ", "Tú >".bright_green());
+        let prompt = if cli.rag_only() { "Tú (solo documentos) >" } else { "Tú >" };
+        print!("\n{} ", prompt.bright_green());
         io::stdout().flush()?;
         
         let input = read_multiline_input()?;
@@ -251,6 +252,10 @@ async fn main() -> Result<()> {
                 if let Err(e) = cli.calibrate_models().await {
                     println!("{}: {:#}", "Error".bright_red(), e);
                 }
+                continue;
+            }
+            cmd if cmd.to_lowercase() == "/rag_only" || cmd.to_lowercase().starts_with("/rag_only ") => {
+                cli.set_rag_only(&cmd["/rag_only".len()..]);
                 continue;
             }
             "/library" => {
