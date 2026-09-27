@@ -26,9 +26,20 @@ Reglas:
 - Cuando termines, responde sin llamar herramientas con un resumen breve de lo que hiciste, en español.";
 
 #[derive(Debug, Deserialize)]
-struct AgentsFile {
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    #[serde(default)]
+    pub orchestrator: OrchestratorConfig,
     #[serde(rename = "agent", default)]
-    agents: Vec<Agent>,
+    pub agents: Vec<Agent>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorConfig {
+    /// Si es None, se usa el modelo seleccionado en el chat
+    pub model: Option<String>,
+    pub think: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -38,27 +49,33 @@ pub struct Agent {
     pub name: String,
     /// Si es None, se usa el modelo seleccionado en el chat
     pub model: Option<String>,
+    /// Descripción breve del rol, que el orquestador usa para repartir las tareas
+    #[serde(default)]
+    pub description: String,
+    /// false desactiva el razonamiento previo de los modelos que lo tienen (mucho más rápido)
+    pub think: Option<bool>,
     pub tools: Vec<String>,
     pub prompt: String,
 }
 
-/// Lee los agentes de agents.toml (o la configuración por defecto si no existe) y los valida.
-pub fn load_agents(path: &Path) -> Result<Vec<Agent>> {
+/// Lee agents.toml (o la configuración por defecto si no existe) y valida los agentes.
+pub fn load_config(path: &Path) -> Result<AgentsConfig> {
     let content = if path.exists() {
         std::fs::read_to_string(path).with_context(|| format!("No se pudo leer {}", path.display()))?
     } else {
         DEFAULT_AGENTS.to_string()
     };
-    parse_agents(&content).with_context(|| format!("Error en {}", path.display()))
+    parse_config(&content).with_context(|| format!("Error en {}", path.display()))
 }
 
-fn parse_agents(content: &str) -> Result<Vec<Agent>> {
-    let agents = toml::from_str::<AgentsFile>(content)?.agents;
+fn parse_config(content: &str) -> Result<AgentsConfig> {
+    let config = toml::from_str::<AgentsConfig>(content)?;
+    let agents = &config.agents;
     if agents.is_empty() {
         bail!("no hay ningún [[agent]] definido");
     }
     let mut ids = HashSet::new();
-    for agent in &agents {
+    for agent in agents {
         if agent.id.trim().is_empty() || agent.id.contains(char::is_whitespace) {
             bail!("el id '{}' no es válido: no puede estar vacío ni tener espacios", agent.id);
         }
@@ -73,7 +90,7 @@ fn parse_agents(content: &str) -> Result<Vec<Agent>> {
             bail!("el agente '{}' no tiene prompt", agent.id);
         }
     }
-    Ok(agents)
+    Ok(config)
 }
 
 /// Separa "/agente <id> <tarea>" en el agente y la tarea. Si la primera palabra no es un id,
@@ -111,7 +128,7 @@ impl Agent {
         for step in 1..=MAX_STEPS {
             println!("{}", format!("⏳ [{}] paso {}: {} está pensando...", self.name, step, model).bright_black());
             let started = Instant::now();
-            let mut reply = client.chat_with_tools(model, &messages, &tool_definitions).await?;
+            let mut reply = client.chat_once(model, &messages, &tool_definitions, self.think, None).await?;
             println!("{}", format!("   ({} s)", started.elapsed().as_secs()).bright_black());
 
             if reply.tool_calls.is_empty() {
@@ -214,7 +231,7 @@ impl Approver for ConsoleApprover {
             return true;
         }
         loop {
-            print!("{}", "   ¿Permitir? [s]í / [n]o / [t]odo lo que queda de esta tarea: ".bright_green());
+            print!("{}", "   ¿Permitir? [s]í / [n]o / [t]odo lo que queda: ".bright_green());
             let _ = io::stdout().flush();
             let mut answer = String::new();
             if io::stdin().read_line(&mut answer).is_err() {
@@ -240,25 +257,28 @@ mod tests {
 
     #[test]
     fn default_agents_file_is_valid() {
-        let agents = parse_agents(DEFAULT_AGENTS).unwrap();
-        let ids: Vec<_> = agents.iter().map(|a| a.id.as_str()).collect();
+        let config = parse_config(DEFAULT_AGENTS).unwrap();
+        let ids: Vec<_> = config.agents.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, vec!["codigo", "textos", "diseno"]);
+        assert!(config.orchestrator.model.is_some());
+        assert!(config.agents.iter().all(|a| !a.description.is_empty()));
     }
 
     #[test]
     fn rejects_invalid_agent_config() {
         let agent = |id: &str, tools: &str| format!("[[agent]]\nid = \"{}\"\nname = \"X\"\ntools = [{}]\nprompt = \"p\"\n", id, tools);
-        assert!(parse_agents("").is_err());
-        assert!(parse_agents(&agent("a", "\"borrar_todo\"")).is_err());
-        assert!(parse_agents(&agent("con espacio", "")).is_err());
-        assert!(parse_agents(&format!("{}{}", agent("a", ""), agent("a", ""))).is_err());
-        let ok = parse_agents(&agent("a", "\"read_file\"")).unwrap();
-        assert_eq!(ok[0].model, None);
+        assert!(parse_config("").is_err());
+        assert!(parse_config(&agent("a", "\"borrar_todo\"")).is_err());
+        assert!(parse_config(&agent("con espacio", "")).is_err());
+        assert!(parse_config(&format!("{}{}", agent("a", ""), agent("a", ""))).is_err());
+        let ok = parse_config(&agent("a", "\"read_file\"")).unwrap();
+        assert_eq!(ok.agents[0].model, None);
+        assert_eq!(ok.orchestrator.model, None);
     }
 
     #[test]
     fn splits_agent_id_from_task() {
-        let agents = parse_agents(DEFAULT_AGENTS).unwrap();
+        let agents = parse_config(DEFAULT_AGENTS).unwrap().agents;
         let (agent, task) = split_agent_task(&agents, "textos Escribe un eslogan");
         assert_eq!((agent.id.as_str(), task), ("textos", "Escribe un eslogan"));
         let (agent, task) = split_agent_task(&agents, "Crea main.py");

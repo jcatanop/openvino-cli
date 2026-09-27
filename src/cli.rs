@@ -9,7 +9,7 @@ use crate::ollama::{OllamaClient, ChatRequest, Message, ModelInfo};
 use crate::rag::RAGSystem;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
-use crate::agent::{load_agents, split_agent_task, ConsoleApprover, AGENTS_FILE};
+use crate::agent::{load_config, split_agent_task, ConsoleApprover, AGENTS_FILE};
 use crate::tools::Workspace;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
@@ -192,7 +192,7 @@ impl ModelCLI {
 
     /// Ejecuta "/agente [id] <tarea>" con el agente indicado (o el primero de agents.toml).
     pub async fn run_agent(&mut self, input: &str) -> Result<()> {
-        let agents = load_agents(Path::new(AGENTS_FILE))?;
+        let agents = load_config(Path::new(AGENTS_FILE))?.agents;
         let (agent, task) = split_agent_task(&agents, input);
         if task.is_empty() {
             anyhow::bail!("Falta la tarea. Uso: /agente {} <tarea>", agent.id);
@@ -218,7 +218,7 @@ impl ModelCLI {
 
     /// Muestra los agentes de agents.toml y si su modelo está instalado.
     pub async fn list_agents(&self) -> Result<()> {
-        let agents = load_agents(Path::new(AGENTS_FILE))?;
+        let agents = load_config(Path::new(AGENTS_FILE))?.agents;
         let installed: Vec<String> = self.client.get_available_models().await.into_iter().map(|m| m.name).collect();
 
         println!("\n{}", format!("=== AGENTES ({}) ===", AGENTS_FILE).bright_yellow());

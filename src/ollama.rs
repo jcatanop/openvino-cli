@@ -112,20 +112,33 @@ impl OllamaClient {
             .await
     }
 
-    /// Envía una conversación con herramientas disponibles y devuelve la respuesta completa
-    /// (sin streaming, para poder leer las llamadas a herramientas de una sola vez).
-    pub async fn chat_with_tools(
+    /// Envía una conversación y devuelve la respuesta completa, sin streaming, para poder leer
+    /// de una sola vez las llamadas a herramientas.
+    /// - `think`: activa o desactiva el razonamiento previo en los modelos que lo soportan
+    ///   (desactivarlo acelera mucho los modelos como gemma4). `None` usa el comportamiento del modelo.
+    /// - `format`: esquema JSON que la respuesta debe cumplir (salida estructurada).
+    pub async fn chat_once(
         &self,
         model: &str,
         messages: &[AgentMessage],
         tools: &[serde_json::Value],
+        think: Option<bool>,
+        format: Option<&serde_json::Value>,
     ) -> anyhow::Result<AgentMessage> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
-            "tools": tools,
             "stream": false,
         });
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(tools);
+        }
+        if let Some(think) = think {
+            body["think"] = serde_json::json!(think);
+        }
+        if let Some(format) = format {
+            body["format"] = format.clone();
+        }
         let response = self.client.post(&self.api_url).json(&body).send().await?;
         let status = response.status();
         let text = response.text().await?;

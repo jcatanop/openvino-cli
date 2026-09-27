@@ -1,23 +1,37 @@
 # Agentes disponibles para /agente <id> <tarea>
 #
 # Campos de cada [[agent]]:
-#   id     - nombre corto para invocarlo (p. ej. /agente textos ...)
-#   name   - nombre que se muestra en pantalla
-#   model  - modelo de Ollama; si se omite, se usa el modelo seleccionado en el chat
-#   tools  - herramientas permitidas: list_files, read_file, write_file, run_command
-#   prompt - instrucciones del rol. Las reglas de uso de herramientas y del workspace
-#            se añaden automáticamente, no hace falta repetirlas aquí.
+#   id          - nombre corto para invocarlo (p. ej. /agente textos ...)
+#   name        - nombre que se muestra en pantalla
+#   description - qué hace el agente; el orquestador lo usa para repartir las tareas
+#   model       - modelo de Ollama; si se omite, se usa el modelo seleccionado en el chat
+#   think       - false desactiva el razonamiento previo (gemma4, qwen3...): mucho más
+#                 rápido en CPU. Si se omite, se usa el comportamiento del modelo.
+#   tools       - herramientas permitidas: list_files, read_file, write_file, run_command
+#   prompt      - instrucciones del rol. Las reglas de uso de herramientas y del workspace
+#                 se añaden automáticamente, no hace falta repetirlas aquí.
 #
 # El primer agente de la lista es el que se usa con /agente <tarea> sin indicar id.
 # Los cambios en este archivo se aplican sin reiniciar el programa.
 #
 # Consejo: si varios agentes usan el mismo modelo, Ollama no tiene que cargar
 # otro modelo en memoria al pasar de uno a otro.
+#
+# Modelos medidos en este equipo (CPU, sin razonamiento, con el modelo ya cargado):
+#   batiai/gemma4-e4b:q4 ~5 s por paso | llama3.1:8b ~8 s | gemma4:12b ~12 s
+#   gemma4:12b con razonamiento activado: 2 a 6 minutos por paso.
+
+# Modelo que planifica /proyecto y reparte las tareas entre los agentes
+[orchestrator]
+model = "batiai/gemma4-e4b:q4"
+think = false
 
 [[agent]]
 id = "codigo"
 name = "Agente de código"
-model = "qwen2.5-coder:7b"
+description = "Programa: crea y modifica código, lo compila y lo prueba ejecutando comandos."
+model = "batiai/gemma4-e4b:q4"
+think = false
 tools = ["list_files", "read_file", "write_file", "run_command"]
 prompt = """
 Eres un desarrollador de software experto.
@@ -29,7 +43,9 @@ Eres un desarrollador de software experto.
 [[agent]]
 id = "textos"
 name = "Agente de textos"
-model = "gemma4:12b"
+description = "Redacta contenidos: textos de páginas web, títulos, descripciones, documentación y marketing."
+model = "batiai/gemma4-e4b:q4"
+think = false
 tools = ["list_files", "read_file", "write_file"]
 prompt = """
 Eres un redactor profesional y experto en contenidos.
@@ -41,7 +57,9 @@ Eres un redactor profesional y experto en contenidos.
 [[agent]]
 id = "diseno"
 name = "Agente de diseño"
-model = "gemma4:12b"
+description = "Diseño gráfico como código: logotipos e iconos SVG, paletas de colores, tipografía y estilos CSS."
+model = "batiai/gemma4-e4b:q4"
+think = false
 tools = ["list_files", "read_file", "write_file"]
 prompt = """
 Eres un diseñador gráfico y de interfaces. No puedes generar imágenes rasterizadas: diseñas mediante código.
