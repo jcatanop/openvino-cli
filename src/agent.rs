@@ -46,8 +46,20 @@ pub struct AgentsConfig {
     pub vision: Option<VisionConfig>,
     #[serde(default)]
     pub chat: ChatConfig,
+    #[serde(default)]
+    pub skills: SkillsConfig,
     #[serde(rename = "agent", default)]
     pub agents: Vec<Agent>,
+}
+
+/// Opciones de los skills.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillsConfig {
+    /// Modelo que revisa la seguridad de los skills descargados y redacta los de /skill new.
+    /// Si se omite, se usa el del orquestador (o el del chat).
+    pub model: Option<String>,
+    pub think: Option<bool>,
 }
 
 /// Opciones del chat normal.

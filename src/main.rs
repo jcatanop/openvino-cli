@@ -12,6 +12,7 @@ mod browser;
 mod chat_log;
 mod library;
 mod skills;
+mod skill_review;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -263,8 +264,10 @@ async fn main() -> Result<()> {
                 cli.show_skills();
                 continue;
             }
-            cmd if cmd.starts_with("/skill ") => {
-                cli.toggle_skill(cmd.trim_start_matches("/skill "));
+            cmd if cmd == "/skill" || cmd.starts_with("/skill ") => {
+                if let Err(e) = cli.skill_command(cmd.trim_start_matches("/skill").trim()).await {
+                    println!("{}: {:#}", "Error".bright_red(), e);
+                }
                 continue;
             }
             "/library" => {

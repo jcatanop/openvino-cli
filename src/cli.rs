@@ -12,6 +12,7 @@ use crate::persistence::ConversationManager;
 use crate::agent::{parse_text_tool_calls, Agent, AgentsConfig, load_config, parse_config, DEFAULT_AGENTS, split_agent_task, ConsoleApprover, AGENTS_FILE};
 use crate::tools::{self, Workspace, ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, READ_WEBPAGE_TOOL, REVIEW_TOOL, RUN_SKILL_SCRIPT_TOOL, SEARCH_LIBRARY_TOOL, WEB_SEARCH_TOOL};
 use crate::skills;
+use crate::skill_review;
 use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
 use crate::chat_log;
@@ -389,6 +390,212 @@ impl ModelCLI {
             }
         }
         println!("{}", "Solo los skills ✅ están disponibles para el modelo. Activar a mano: /skill <nombre> · desactivar: /skill off".bright_black());
+    }
+
+    /// "/skill ...": off, install <ruta>, review <nombre>, new <nombre>, o <nombre> para activarlo.
+    pub async fn skill_command(&mut self, argument: &str) -> Result<()> {
+        let (sub, rest) = argument.split_once(char::is_whitespace).unwrap_or((argument, ""));
+        match sub {
+            "" => {
+                println!("{}", "Uso: /skill <nombre> | /skill off | /skill new <nombre> | /skill install <carpeta o .zip> | /skill review <nombre>".bright_yellow());
+                Ok(())
+            }
+            "install" => self.install_skill(rest.trim()).await,
+            "new" => self.create_skill(rest.trim()).await,
+            "review" => self.review_installed_skill(rest.trim()).await,
+            _ => {
+                self.toggle_skill(argument);
+                Ok(())
+            }
+        }
+    }
+
+    /// Modelo (y think) para revisar y redactar skills: [skills] model, o el del orquestador, o el del chat.
+    async fn skills_model(&self) -> Result<(String, Option<bool>)> {
+        let config = load_config(Path::new(AGENTS_FILE))?;
+        let (model, think) = match (&config.skills.model, &config.orchestrator.model) {
+            (Some(m), _) => (m.clone(), config.skills.think),
+            (None, Some(m)) => (m.clone(), config.orchestrator.think),
+            (None, None) => (self.model.clone(), None),
+        };
+        self.ensure_model_installed(&model, "revisor de skills").await?;
+        Ok((model, think))
+    }
+
+    /// Análisis automático + revisión del modelo + confirmación proporcional al riesgo.
+    /// Devuelve el riesgo si el usuario acepta.
+    async fn review_and_confirm(&self, skill: &skills::Skill, origin: &str, action: &str) -> Result<Option<skill_review::Risk>> {
+        println!("{}", format!("🔍 Revisando la seguridad de '{}'...", skill.name).bright_yellow());
+        if let Some(requirements) = &skill.compatibility {
+            println!("{}", format!("   Requisitos que declara el skill: {}", requirements).bright_black());
+        }
+        let report = skill_review::scan(&skill.dir)?;
+        let (model, think) = self.skills_model().await?;
+        println!("{}", format!("   El modelo {} está leyendo el skill (puede tardar unos minutos)...", model).bright_black());
+        let started = std::time::Instant::now();
+        let review = skill_review::model_review(&self.client, &model, think, &skill.name, &skill.description, &skill.dir, &report).await;
+        println!("{}", format!("   ({} s)", started.elapsed().as_secs()).bright_black());
+        let risk = skill_review::overall_risk(&report, review.as_ref().ok());
+        skill_review::print_report(&skill.name, origin, &report, review.as_ref(), &model, risk);
+        self.append_to_log(&format!("Revisión de seguridad del skill {}", skill.name), &format!(
+            "Origen: {}\nRiesgo global: {}\nHallazgos automáticos: {}\nRevisión del modelo: {}",
+            origin, risk.label(), report.findings.len(),
+            review.as_ref().map(|r| format!("{} — {}", r.risk, r.summary)).unwrap_or_else(|e| format!("no disponible ({:#})", e))
+        ))?;
+
+        let accepted = match risk {
+            skill_review::Risk::Alto => {
+                println!("{}", "⛔ Riesgo ALTO: no se recomienda instalarlo.".bright_red());
+                print!("{}", format!("   Para {} igualmente, escribe su nombre ({}); Enter para cancelar: ", action, skill.name).bright_green());
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                answer.trim() == skill.name
+            }
+            skill_review::Risk::Medio => {
+                println!("{}", "⚠️  Riesgo MEDIO: revisa los hallazgos antes de decidir.".bright_yellow());
+                ask_yes_no(&format!("¿{} el skill '{}'?", capitalize(action), skill.name))
+            }
+            skill_review::Risk::Bajo => ask_yes_no(&format!("¿{} el skill '{}'?", capitalize(action), skill.name)),
+        };
+        Ok(accepted.then_some(risk))
+    }
+
+    /// "/skill install <carpeta o .zip>": revisa un skill descargado y, si lo aceptas, lo copia a skills/.
+    async fn install_skill(&mut self, source: &str) -> Result<()> {
+        if source.is_empty() {
+            anyhow::bail!("Uso: /skill install <carpeta del skill o archivo .zip>");
+        }
+        let source_path = expand_home(source);
+        if !source_path.exists() {
+            anyhow::bail!("No existe '{}'", source_path.display());
+        }
+        // Un .zip se extrae en una carpeta temporal para revisarlo antes de instalar nada
+        let temp = std::env::temp_dir().join(format!("ollama-cli-skill-{}", std::process::id()));
+        let root = if source_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+            let _ = std::fs::remove_dir_all(&temp);
+            std::fs::create_dir_all(&temp)?;
+            let status = tokio::process::Command::new("unzip").arg("-q").arg(&source_path).arg("-d").arg(&temp)
+                .status().await.context("No se pudo ejecutar unzip (¿está instalado?)")?;
+            if !status.success() {
+                anyhow::bail!("unzip no pudo extraer {}", source_path.display());
+            }
+            temp.clone()
+        } else {
+            source_path.clone()
+        };
+        let result = self.install_from(&root, &source_path.display().to_string()).await;
+        let _ = std::fs::remove_dir_all(&temp);
+        result
+    }
+
+    async fn install_from(&mut self, root: &Path, origin: &str) -> Result<()> {
+        let candidates = skill_review::find_skill_dirs(root);
+        let skill_dir = match candidates.as_slice() {
+            [] => anyhow::bail!("No se encontró ningún SKILL.md en {}", origin),
+            [one] => one.clone(),
+            many => {
+                println!("{}", "Hay varios skills en esa ubicación. Instala uno indicando su carpeta:".bright_yellow());
+                for dir in many {
+                    println!("   /skill install {}", dir.display());
+                }
+                return Ok(());
+            }
+        };
+        let skill = skills::load_downloaded_skill(&skill_dir).map_err(|problems| {
+            anyhow::anyhow!("El skill no cumple el formato estándar:\n   - {}", problems.join("\n   - "))
+        })?;
+        let destination = Path::new(skills::SKILLS_DIR).join(&skill.name);
+        if destination.exists() {
+            println!("{}", format!("⚠️  Ya hay un skill '{}' instalado: si continúas, se reemplazará.", skill.name).bright_yellow());
+        }
+        let Some(risk) = self.review_and_confirm(&skill, origin, "instalar").await? else {
+            println!("{}", "No se instaló el skill.".bright_yellow());
+            return Ok(());
+        };
+        if destination.exists() {
+            std::fs::remove_dir_all(&destination)?;
+        }
+        skill_review::copy_skill(&skill.dir, &destination)?;
+        let installed = skills::load_skill(&destination).map_err(|p| anyhow::anyhow!("{}", p.join("; ")))?;
+        skills::register(Path::new(skills::SKILLS_DIR), &installed, skills::Origin::Instalado, risk.label())?;
+        println!("{}", format!("✅ Skill '{}' instalado en {} (riesgo {}).", installed.name, destination.display(), risk.label()).bright_green());
+        println!("{}", "   El modelo ya puede usarlo; cada script que quiera ejecutar te pedirá confirmación.".bright_black());
+        Ok(())
+    }
+
+    /// "/skill new <nombre>": crea un skill a partir de unas preguntas; el modelo redacta la
+    /// descripción y las instrucciones y el programa genera un encabezado siempre válido.
+    async fn create_skill(&mut self, name: &str) -> Result<()> {
+        let problems = skills::name_problems(name, name);
+        if !problems.is_empty() {
+            anyhow::bail!("Nombre no válido: {}. Usa minúsculas, números y guiones, p. ej. /skill new actas-reunion", problems.join("; "));
+        }
+        if Path::new(skills::SKILLS_DIR).join(name).exists() {
+            anyhow::bail!("Ya existe un skill llamado '{}'", name);
+        }
+        println!("{}", format!("🧩 Nuevo skill '{}'. Responde unas preguntas (Enter vacío para cancelar):", name).bright_green());
+        let what = ask_line("¿Qué debe hacer el skill?")?;
+        if what.is_empty() {
+            println!("{}", "Cancelado.".bright_yellow());
+            return Ok(());
+        }
+        let when = ask_line("¿Cuándo debe usarse? (p. ej. cuando pida un acta de reunión)")?;
+        println!("{}", "Pasos, reglas o ejemplos importantes, uno por línea (línea vacía para terminar):".bright_cyan());
+        let mut steps = Vec::new();
+        loop {
+            let line = ask_line("  ")?;
+            if line.is_empty() {
+                break;
+            }
+            steps.push(line);
+        }
+
+        let (model, think) = self.skills_model().await?;
+        println!("{}", format!("✍️  {} está redactando el skill...", model).bright_yellow());
+        let (description, instructions) = match draft_skill(&self.client, &model, think, name, &what, &when, &steps).await {
+            Ok(draft) => draft,
+            Err(e) => {
+                println!("{}", format!("⚠️  El modelo no pudo redactarlo ({:#}); se crea directamente con tus respuestas.", e).bright_yellow());
+                basic_skill_text(&what, &when, &steps)
+            }
+        };
+        let content = skills::render_skill_md(name, &description, &instructions)?;
+        println!("\n{}", "===== SKILL.md =====".bright_yellow());
+        println!("{}", content);
+        println!("{}", "====================".bright_yellow());
+        if !ask_yes_no("¿Guardar este skill?") {
+            println!("{}", "No se guardó.".bright_yellow());
+            return Ok(());
+        }
+        let skill = skills::save_created_skill(Path::new(skills::SKILLS_DIR), name, &content)?;
+        println!("{}", format!("✅ Skill '{}' creado en {}.", skill.name, skill.dir.display()).bright_green());
+        println!("{}", "   Puedes editar SKILL.md cuando quieras y añadir carpetas references/, assets/ o scripts/.".bright_black());
+        println!("{}", format!("   Pruébalo pidiendo algo que coincida con su descripción, o actívalo con /skill {}.", skill.name).bright_black());
+        Ok(())
+    }
+
+    /// "/skill review <nombre>": revisa un skill copiado a mano en skills/ (o que cambió) y lo habilita.
+    async fn review_installed_skill(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            anyhow::bail!("Uso: /skill review <nombre>");
+        }
+        let catalog = skills::catalog();
+        let Some(item) = catalog.items.iter().find(|i| i.skill.name == name) else {
+            anyhow::bail!("No hay ningún skill válido llamado '{}' en {}. Usa /skills para ver la lista.", name, skills::SKILLS_DIR);
+        };
+        if item.entry.as_ref().is_some_and(|e| e.origin == skills::Origin::Creado) {
+            println!("{}", "Este skill lo creaste tú con /skill new: no necesita revisión.".bright_black());
+            return Ok(());
+        }
+        match self.review_and_confirm(&item.skill, &item.skill.dir.display().to_string(), "habilitar").await? {
+            Some(risk) => {
+                skills::register(Path::new(skills::SKILLS_DIR), &item.skill, skills::Origin::Instalado, risk.label())?;
+                println!("{}", format!("✅ Skill '{}' habilitado (riesgo {}).", name, risk.label()).bright_green());
+            }
+            None => println!("{}", format!("El skill '{}' sigue deshabilitado. Puedes borrar su carpeta: {}/{}", name, skills::SKILLS_DIR, name).bright_yellow()),
+        }
+        Ok(())
     }
 
     /// "/skill <nombre>": activa un skill para esta conversación; "/skill off" desactiva todos.
@@ -823,6 +1030,9 @@ impl ModelCLI {
         println!("{}  - Responder solo con los documentos de doc_input", "/RAG_only [on|off]".bright_cyan());
         println!("{}  - Listar los skills instalados", "/skills".bright_cyan());
         println!("{}  - Activar un skill para la conversación (off: desactivar)", "/skill <nombre> | /skill off".bright_cyan());
+        println!("{}  - Revisar la seguridad de un skill descargado e instalarlo", "/skill install <carpeta o .zip>".bright_cyan());
+        println!("{}  - Revisar y habilitar un skill copiado a mano en ./skills", "/skill review <nombre>".bright_cyan());
+        println!("{}  - Crear un skill nuevo con ayuda del modelo", "/skill new <nombre>".bright_cyan());
         println!("{}  - Ver la biblioteca (documentos y páginas guardadas)", "/library".bright_cyan());
         println!("{}  - Quitar una entrada de la biblioteca", "/library remove <url o ruta>".bright_cyan());
         println!("{}  - Volver a descargar una página de la biblioteca", "/refresh <url>".bright_cyan());
@@ -1108,6 +1318,71 @@ fn parse_toggle(argument: &str, current: bool) -> Option<bool> {
         "on" | "si" | "sí" | "1" | "true" => Some(true),
         "off" | "no" | "0" | "false" => Some(false),
         _ => None,
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or(String::new(), |c| c.to_uppercase().collect::<String>() + chars.as_str())
+}
+
+const SKILL_WRITER_PROMPT: &str = "Redactas skills en el formato Agent Skills: instrucciones que un asistente de IA local \
+(un modelo pequeño) seguirá para una tarea concreta.
+- 'descripcion': una o dos frases que digan QUÉ hace el skill y CUÁNDO usarlo, con palabras clave que el usuario usaría. Máximo 300 caracteres.
+- 'instrucciones': Markdown con un título, pasos numerados claros y breves, las reglas importantes y, si ayuda, un ejemplo corto \
+de entrada y salida. Incluye cómo actuar ante datos que falten (nunca inventarlos). Máximo 60 líneas.
+Respeta exactamente lo que pidió el usuario; no añadas funciones que no pidió. Escribe en español.";
+
+/// Pide al modelo la descripción y las instrucciones de un skill nuevo.
+async fn draft_skill(client: &OllamaClient, model: &str, think: Option<bool>, name: &str, what: &str, when: &str,
+                     steps: &[String]) -> Result<(String, String)> {
+    let request = format!(
+        "Nombre del skill: {}\nQué debe hacer: {}\nCuándo usarlo: {}\nPasos o reglas del usuario:\n{}",
+        name, what, if when.is_empty() { "(no indicado)" } else { when },
+        if steps.is_empty() { "(ninguno)".to_string() } else { steps.iter().map(|s| format!("- {}", s)).collect::<Vec<_>>().join("\n") }
+    );
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "descripcion": { "type": "string" }, "instrucciones": { "type": "string" } },
+        "required": ["descripcion", "instrucciones"],
+    });
+    let messages = [AgentMessage::new("system", SKILL_WRITER_PROMPT), AgentMessage::new("user", request)];
+    let reply = client.chat_once(model, &messages, &[], think, Some(&schema)).await?;
+    let draft: serde_json::Value = serde_json::from_str(reply.content.trim())?;
+    let description = draft["descripcion"].as_str().unwrap_or("").trim().to_string();
+    let instructions = draft["instrucciones"].as_str().unwrap_or("").trim().to_string();
+    if description.is_empty() || instructions.is_empty() {
+        anyhow::bail!("la respuesta del modelo está incompleta");
+    }
+    Ok((description.chars().take(1024).collect(), instructions))
+}
+
+/// Skill construido directamente con las respuestas del usuario (si el modelo no está disponible).
+fn basic_skill_text(what: &str, when: &str, steps: &[String]) -> (String, String) {
+    let description = if when.is_empty() { what.to_string() } else { format!("{} Úsalo {}", what.trim_end_matches('.'), when) };
+    let mut instructions = format!("# Instrucciones\n\n{}\n", what);
+    if !steps.is_empty() {
+        instructions.push('\n');
+        for (i, step) in steps.iter().enumerate() {
+            instructions.push_str(&format!("{}. {}\n", i + 1, step));
+        }
+    }
+    (description.chars().take(1024).collect(), instructions)
+}
+
+fn ask_line(question: &str) -> Result<String> {
+    print!("{} ", question.bright_cyan());
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_string())
+}
+
+/// Acepta rutas con ~ (carpeta personal).
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
     }
 }
 

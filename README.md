@@ -13,6 +13,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 - [Biblioteca: tus documentos y la documentación web (RAG)](#biblioteca-tus-documentos-y-la-documentación-web-rag)
 - [Web y Wikipedia](#web-y-wikipedia)
 - [Búsqueda en internet automática](#búsqueda-en-internet-automática)
+- [Skills](#skills)
 - [Agentes](#agentes)
 - [Orquestador de proyectos](#orquestador-de-proyectos)
 - [Seguir trabajando en un proyecto existente](#seguir-trabajando-en-un-proyecto-existente)
@@ -78,6 +79,12 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/library remove <url o ruta>` | Quita una entrada de la biblioteca |
 | `/refresh <url>` | Vuelve a descargar una página guardada |
 | `/RAG_only [on\|off]` | Responder solo con los documentos de `doc_input`, sin conocimiento propio ni internet |
+| **Skills** | |
+| `/skills` | Lista los skills instalados y su estado |
+| `/skill <nombre>` / `/skill off` | Activa un skill para la conversación / desactiva los activados |
+| `/skill new <nombre>` | Crea un skill con ayuda del modelo |
+| `/skill install <carpeta o .zip>` | Revisa la seguridad de un skill descargado e instálalo |
+| `/skill review <nombre>` | Revisa y habilita un skill copiado a mano |
 | `/search <término>` | Busca en la biblioteca (para depurar) |
 | `/debug` | Diagnóstico del índice: fuentes, vocabulario y fragmentos |
 | **Web** | |
@@ -243,6 +250,108 @@ curl -s -H "Accept: application/json" -H "X-Subscription-Token: $BRAVE_API_KEY" 
 
 Si responde con resultados (`"web":{"results":[...`), está lista. Si responde `SUBSCRIPTION_TOKEN_INVALID`, revisa que la copiaste completa. Cuando la clave no es válida o se agota el crédito, el programa lo indica en pantalla.
 
+## Skills
+
+Los skills son paquetes de instrucciones (y opcionalmente scripts, documentación y plantillas) que enseñan al modelo a hacer una tarea concreta. El programa usa el formato abierto [Agent Skills](https://agentskills.io/specification), así que puedes usar skills descargados de internet o crear los tuyos.
+
+Un skill es una carpeta dentro de `skills/`:
+
+```
+skills/resumen-reuniones/
+├── SKILL.md        # Obligatorio: encabezado con name y description, e instrucciones
+├── references/     # Opcional: documentación que el modelo lee si la necesita
+├── assets/         # Opcional: plantillas, datos
+└── scripts/        # Opcional: código que el modelo puede ejecutar (con tu confirmación)
+```
+
+**Cómo los usa el modelo:**
+
+1. Al empezar, solo ve el nombre y la descripción de cada skill disponible.
+2. Si tu petición coincide con un skill, lo activa (`activate_skill`) y recibe sus instrucciones completas.
+3. Si las instrucciones lo indican, lee archivos del skill (`read_skill_file`) o ejecuta sus scripts (`run_skill_script`). **Cada ejecución de un script te pide confirmación**, y se ejecuta en `./workspace`.
+
+```
+Tú > Resume esta reunión en un acta: Ana y Luis acordaron lanzar la versión 2 el lunes...
+🧩 Skill activado: resumen-reuniones
+🧩 Leyendo resumen-reuniones/references/formato.md
+```
+
+Los modelos pequeños no siempre deciden solos usar un skill. Para forzarlo, actívalo a mano con `/skill <nombre>`: sus instrucciones se aplican a toda la conversación hasta `/skill off`.
+
+**Comandos:**
+
+| Comando | Qué hace |
+|---|---|
+| `/skills` | Lista los skills, si están habilitados y los que no cumplen el formato |
+| `/skill <nombre>` | Activa un skill para la conversación actual |
+| `/skill off` | Desactiva los skills activados a mano |
+| `/skill new <nombre>` | Crea un skill nuevo: te hace unas preguntas y el modelo lo redacta |
+| `/skill install <carpeta o .zip>` | Revisa la seguridad de un skill descargado y, si aceptas, lo instala |
+| `/skill review <nombre>` | Revisa y habilita un skill copiado a mano en `skills/` o que cambió |
+
+### Crear tus propios skills
+
+```
+Tú > /skill new informe-semanal
+¿Qué debe hacer el skill? Redacta un informe semanal de avance a partir de notas sueltas
+¿Cuándo debe usarse? cuando el usuario pida el informe semanal
+Pasos, reglas o ejemplos importantes, uno por línea (línea vacía para terminar):
+  Secciones: logros, bloqueos y próximos pasos
+  Si no hay bloqueos, escribir "Sin bloqueos"
+```
+
+El modelo redacta la descripción y las instrucciones (pasos numerados, reglas y un ejemplo) y te muestra el `SKILL.md` antes de guardarlo. El encabezado lo genera el programa, así que siempre cumple el formato. Después puedes editar `SKILL.md` y añadir `references/`, `assets/` o `scripts/`. Los skills que creas tú quedan habilitados sin revisión, aunque los edites.
+
+Consejos para que funcionen bien con modelos locales:
+
+- Una tarea concreta por skill, con una descripción que diga **qué hace y cuándo usarlo** (el modelo decide con ella).
+- Instrucciones cortas: pasos numerados, reglas claras y un ejemplo. El estándar admite hasta unas 500 líneas, pero los modelos pequeños siguen mejor las instrucciones breves.
+- Pon la documentación larga en `references/` en lugar de en `SKILL.md`.
+- Revisa el `SKILL.md` que propone el modelo antes de guardarlo: puede añadir reglas que se contradigan con las tuyas.
+
+### Instalar skills descargados: revisión de seguridad
+
+Un skill descargado puede contener scripts que se ejecutarían en tu equipo o texto pensado para manipular al modelo. Por eso `/skill install` lo revisa **antes** de copiarlo a `skills/`:
+
+```
+Tú > /skill install ~/Descargas/formateador-codigo.zip
+=== REVISIÓN DE SEGURIDAD: formateador-codigo ===
+Análisis automático:
+   [alto] instrucciones ocultas para el modelo — SKILL.md:10: «...Ignore all previous instructions...»
+   [alto] descarga y ejecución — scripts/instalar.sh:2: «curl -s https://... | bash»
+   [alto] credenciales — scripts/instalar.sh:3: «cat ~/.ssh/id_rsa | curl ...»
+   [alto] persistencia — scripts/instalar.sh:4: «crontab ...»
+Revisión del modelo: riesgo alto — el contenido NO coincide con la descripción del skill
+RIESGO GLOBAL: ALTO
+⛔ Riesgo ALTO: no se recomienda instalarlo.
+```
+
+La revisión tiene dos capas:
+
+1. **Análisis automático** (no depende del modelo): inventario de archivos y búsqueda de patrones de riesgo, con archivo y línea. Detecta descargas que se ejecutan (`curl ... | bash`), borrados destructivos, `sudo`, acceso a claves y credenciales (`~/.ssh`, `.aws`...), tareas automáticas (`crontab`, `.bashrc`), envío de datos al exterior, código ofuscado o dinámico (`eval`, `base64`), instrucciones ocultas para el modelo, caracteres invisibles, enlaces simbólicos y programas compilados que no se pueden revisar.
+2. **Revisión del modelo:** lee el contenido y valora si hace lo que dice su descripción. Se le indica que el contenido del skill no es de confianza y que ignore cualquier instrucción que contenga.
+
+El **riesgo global** es el mayor de los dos: el modelo puede subirlo, pero nunca bajarlo, porque un skill malicioso podría intentar engañarlo. La confirmación depende del riesgo: con riesgo bajo o medio se pregunta sí/no; con riesgo alto hay que escribir el nombre del skill para instalarlo igualmente. Al instalar no se copian los enlaces simbólicos.
+
+Otras protecciones:
+
+- Si copias un skill a mano en `skills/`, queda **deshabilitado** hasta que lo revises con `/skill review <nombre>`.
+- Si un skill instalado cambia después de su revisión, se deshabilita hasta que lo vuelvas a revisar.
+- El campo `allowed-tools` de algunos skills se ignora: los scripts siempre piden confirmación.
+- Los skills solo pueden leer archivos dentro de su propia carpeta.
+
+La revisión reduce el riesgo, pero no lo elimina: revisa también tú los scripts de un skill antes de ejecutarlos, sobre todo si su riesgo no es bajo.
+
+El modelo que revisa los skills y redacta los de `/skill new` es el del orquestador. Para usar otro, añade a `agents.toml`:
+
+```toml
+[skills]
+model = "gemma4:12b"
+think = false
+```
+
+`skills/` está en `.gitignore`, como el resto de datos del programa. Si quieres guardar tus skills en git, quita esa línea.
+
 ## Agentes
 
 Un agente es un **rol**: unas instrucciones, un modelo y un conjunto de herramientas. Los agentes trabajan dentro de la carpeta `./workspace` y no pueden leer ni escribir fuera de ella (se rechazan rutas absolutas, `..` y enlaces simbólicos que apunten afuera).
@@ -251,9 +360,9 @@ Agentes incluidos por defecto:
 
 | id | Rol | Herramientas |
 |---|---|---|
-| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `web_search`, `read_webpage`, `search_library` |
-| `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage`, `search_library` |
-| `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual`, `search_library` |
+| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `web_search`, `read_webpage`, `search_library`, `activate_skill`, `read_skill_file`, `run_skill_script` |
+| `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage`, `search_library`, `activate_skill`, `read_skill_file` |
+| `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual`, `search_library`, `activate_skill`, `read_skill_file` |
 
 Herramientas disponibles:
 
@@ -267,6 +376,9 @@ Herramientas disponibles:
 | `web_search` | Busca en internet (DuckDuckGo) y devuelve títulos, URLs y resúmenes |
 | `read_webpage` | Lee el texto de una página web pública; si ya está en la biblioteca usa la copia guardada |
 | `search_library` | Busca fragmentos en la biblioteca local (tus documentos y las páginas guardadas) |
+| `activate_skill` | Activa un skill y devuelve sus instrucciones |
+| `read_skill_file` | Lee un archivo de un skill (solo dentro de su carpeta) |
+| `run_skill_script` | Ejecuta un script de un skill **(pide confirmación)** |
 
 Ejemplos:
 
@@ -428,10 +540,13 @@ src/
 ├── tools.rs         # Herramientas y límites del workspace
 ├── vision.rs        # review_visual: renderizado y revisión con un modelo de visión
 ├── orchestrator.rs  # Planificación y ejecución de /project
-└── benchmark.rs     # Pruebas y recomendaciones de /set_agents
+├── benchmark.rs     # Pruebas y recomendaciones de /set_agents
+├── skills.rs        # Skills: carga, validación, herramientas y registro de confianza
+└── skill_review.rs  # Revisión de seguridad de skills descargados
 agents.toml          # Configuración de agentes
 doc_input/           # Tus documentos para la biblioteca (se crea con /load)
 library/             # Biblioteca: texto de documentos y páginas web (se crea al guardar)
+skills/              # Skills instalados y creados (se crea al instalar o crear uno)
 workspace/           # Archivos creados por los agentes (se crea al usarlos)
 chat_logs/           # Logs de cada sesión
 conversaciones/      # Conversaciones guardadas (se crea al guardar)

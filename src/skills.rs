@@ -140,6 +140,16 @@ fn trust_of(skill: &Skill, entry: Option<&RegistryEntry>) -> Trust {
 
 /// Lee y valida un skill según el estándar. Devuelve la lista de problemas si no es válido.
 pub fn load_skill(dir: &Path) -> std::result::Result<Skill, Vec<String>> {
+    parse_skill(dir, true)
+}
+
+/// Lee un skill descargado antes de instalarlo: aplica todas las reglas salvo que el nombre
+/// coincida con la carpeta (al instalarlo se copia a una carpeta con su nombre).
+pub fn load_downloaded_skill(dir: &Path) -> std::result::Result<Skill, Vec<String>> {
+    parse_skill(dir, false)
+}
+
+fn parse_skill(dir: &Path, check_dir_name: bool) -> std::result::Result<Skill, Vec<String>> {
     let skill_md = dir.join("SKILL.md");
     let content = fs::read_to_string(&skill_md).map_err(|_| vec!["falta el archivo SKILL.md".to_string()])?;
     let (frontmatter, body) = split_frontmatter(&content).map_err(|e| vec![e])?;
@@ -150,7 +160,8 @@ pub fn load_skill(dir: &Path) -> std::result::Result<Skill, Vec<String>> {
     let mut problems = Vec::new();
     let dir_name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
     let name = field("name").unwrap_or_default();
-    problems.extend(name_problems(&name, &dir_name));
+    let expected_dir = if check_dir_name { dir_name.as_str() } else { name.as_str() };
+    problems.extend(name_problems(&name, expected_dir));
     let description = field("description").unwrap_or_default();
     if description.is_empty() {
         problems.push("falta 'description'".to_string());
@@ -237,6 +248,37 @@ pub fn register(dir: &Path, skill: &Skill, origin: Origin, risk: &str) -> Result
     fs::create_dir_all(dir)?;
     fs::write(dir.join(REGISTRY_FILE), serde_json::to_string_pretty(&registry)?)?;
     Ok(())
+}
+
+/// Contenido de SKILL.md: encabezado YAML generado por el programa (siempre válido) e instrucciones.
+pub fn render_skill_md(name: &str, description: &str, instructions: &str) -> Result<String> {
+    let mut header = serde_yaml::Mapping::new();
+    header.insert("name".into(), name.into());
+    header.insert("description".into(), description.trim().into());
+    let mut metadata = serde_yaml::Mapping::new();
+    metadata.insert("creado-con".into(), "ai-local-cli".into());
+    metadata.insert("fecha".into(), Local::now().format("%Y-%m-%d").to_string().into());
+    header.insert("metadata".into(), serde_yaml::Value::Mapping(metadata));
+    Ok(format!("---\n{}---\n\n{}\n", serde_yaml::to_string(&header)?, instructions.trim()))
+}
+
+/// Guarda un skill creado por el usuario y lo registra como de confianza.
+pub fn save_created_skill(dir: &Path, name: &str, content: &str) -> Result<Skill> {
+    let skill_dir = dir.join(name);
+    if skill_dir.exists() {
+        bail!("Ya existe un skill llamado '{}'", name);
+    }
+    fs::create_dir_all(&skill_dir)?;
+    fs::write(skill_dir.join("SKILL.md"), content)?;
+    let skill = match load_skill(&skill_dir) {
+        Ok(skill) => skill,
+        Err(problems) => {
+            let _ = fs::remove_dir_all(&skill_dir);
+            bail!("El skill generado no es válido: {}", problems.join("; "));
+        }
+    };
+    register(dir, &skill, Origin::Creado, "creado")?;
+    Ok(skill)
 }
 
 /// Lista de skills de confianza para el prompt del modelo (None si no hay ninguno).
@@ -501,6 +543,18 @@ mod tests {
         assert!(prompt_section(&catalog_in(&dir)).is_none());
         register(&dir, &load_skill(&dir.join("saludar")).unwrap(), Origin::Creado, "creado").unwrap();
         assert!(prompt_section(&catalog_in(&dir)).unwrap().ends_with("- saludar: Saluda al usuario"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn created_skills_are_valid_and_trusted() {
+        let dir = skills_dir("creado");
+        let content = render_skill_md("actas", "Redacta actas: úsalo cuando \"pidan\" un acta: con decisiones", "# Pasos\n1. Lee las notas.").unwrap();
+        let skill = save_created_skill(&dir, "actas", &content).unwrap();
+        assert_eq!(skill.description, "Redacta actas: úsalo cuando \"pidan\" un acta: con decisiones", "comillas y ':' no rompen el YAML");
+        assert_eq!(skill.body, "# Pasos\n1. Lee las notas.");
+        assert!(catalog_in(&dir).find_trusted("actas").is_some());
+        assert!(save_created_skill(&dir, "actas", &content).is_err(), "no sobrescribe uno existente");
         let _ = fs::remove_dir_all(&dir);
     }
 
