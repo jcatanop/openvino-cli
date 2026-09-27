@@ -3,6 +3,8 @@ use reqwest::Client;
 use regex::Regex;
 use scraper::{Html, Selector};
 use colored::*;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub struct WebScraper {
     client: Client,
@@ -155,5 +157,269 @@ impl WebScraper {
         }
         
         Err(anyhow::anyhow!("No se encontraron resultados en Wikipedia"))
+    }
+
+    /// Busca en DuckDuckGo (versión HTML, sin clave de API) y devuelve los primeros resultados.
+    /// Respeta una pausa mínima entre búsquedas y, si DuckDuckGo pide la verificación
+    /// anti-bots, deja de consultarlo durante un tiempo en lugar de insistir.
+    pub async fn search_web(&self, query: &str, max_results: usize) -> Result<Vec<SearchResult>> {
+        let wait = {
+            let mut state = search_state().lock().unwrap();
+            let now = Instant::now();
+            if let Some(until) = state.blocked_until.filter(|until| *until > now) {
+                return Err(anyhow::anyhow!("{} (quedan {} s)", THROTTLED_MESSAGE, (until - now).as_secs()));
+            }
+            // Reservar el turno de esta búsqueda para que las siguientes esperen tras ella
+            let slot = state.last_search.map_or(now, |last| (last + MIN_SEARCH_INTERVAL).max(now));
+            state.last_search = Some(slot);
+            slot - now
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+
+        let response = self.client
+            .get("https://html.duckduckgo.com/html/")
+            .query(&[("q", query)])
+            .send()
+            .await?;
+        let status = response.status();
+        let html = response.text().await?;
+        if is_duckduckgo_challenge(status.as_u16(), &html) {
+            search_state().lock().unwrap().blocked_until = Some(Instant::now() + THROTTLE_PAUSE);
+            return Err(anyhow::anyhow!("{}", THROTTLED_MESSAGE));
+        }
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("DuckDuckGo respondió {}", status));
+        }
+        let results = parse_duckduckgo_results(&html, max_results);
+        if results.is_empty() {
+            return Err(anyhow::anyhow!("La búsqueda no encontró resultados; prueba con otros términos"));
+        }
+        Ok(results)
+    }
+}
+
+/// Pausa mínima entre búsquedas, para no provocar el bloqueo anti-bots de DuckDuckGo
+const MIN_SEARCH_INTERVAL: Duration = Duration::from_secs(3);
+/// Tiempo sin buscar después de que DuckDuckGo pida la verificación anti-bots
+const THROTTLE_PAUSE: Duration = Duration::from_secs(120);
+const THROTTLED_MESSAGE: &str = "DuckDuckGo está limitando las búsquedas (verificación anti-bots por demasiadas consultas seguidas); la búsqueda web se pausa unos minutos";
+
+#[derive(Default)]
+struct SearchState {
+    last_search: Option<Instant>,
+    blocked_until: Option<Instant>,
+}
+
+/// Estado compartido por todas las búsquedas del programa (chat y agentes).
+fn search_state() -> &'static Mutex<SearchState> {
+    static STATE: OnceLock<Mutex<SearchState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(SearchState::default()))
+}
+
+/// DuckDuckGo responde 202 con una página "anomaly" cuando pide verificar que no eres un bot.
+fn is_duckduckgo_challenge(status: u16, html: &str) -> bool {
+    status == 202 || html.contains("anomaly-modal")
+}
+
+pub const WEB_SEARCH_TOOL: &str = "web_search";
+pub const READ_WEBPAGE_TOOL: &str = "read_webpage";
+const MAX_SEARCH_RESULTS: usize = 6;
+const MAX_PAGE_CHARS: usize = 12_000;
+
+pub fn is_web_tool(name: &str) -> bool {
+    name == WEB_SEARCH_TOOL || name == READ_WEBPAGE_TOOL
+}
+
+/// Ejecuta web_search o read_webpage. Los errores se devuelven como texto para el modelo.
+pub async fn execute_web_tool(scraper: &WebScraper, name: &str, args: &serde_json::Value) -> String {
+    let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty());
+    let result = match name {
+        WEB_SEARCH_TOOL => match arg("query") {
+            Some(query) => {
+                println!("{}", format!("🔎 Buscando en internet: {}", query).bright_cyan());
+                scraper.search_web(query, MAX_SEARCH_RESULTS).await
+                    .map(|results| format_search_results(query, &results))
+                    .map_err(|e| if e.to_string().starts_with(THROTTLED_MESSAGE) {
+                        // Indicar al modelo qué hacer en lugar de reintentar la búsqueda
+                        anyhow::anyhow!("{}. No vuelvas a llamar a web_search ahora. Si conoces la URL de la documentación \
+                            oficial, léela con read_webpage; si no, responde con lo que sabes e indica que no pudiste verificarlo en internet.", e)
+                    } else {
+                        e
+                    })
+            }
+            None => Err(anyhow::anyhow!("Falta el argumento 'query'")),
+        },
+        READ_WEBPAGE_TOOL => match arg("url") {
+            Some(url) => match check_public_url(url) {
+                Ok(()) => scraper.fetch_url_text(url).await.map(|text| truncate_page(url, &text)),
+                Err(e) => Err(e),
+            },
+            None => Err(anyhow::anyhow!("Falta el argumento 'url'")),
+        },
+        _ => Err(anyhow::anyhow!("Herramienta web desconocida: '{}'", name)),
+    };
+    result.unwrap_or_else(|e| format!("Error: {:#}", e))
+}
+
+fn format_search_results(query: &str, results: &[SearchResult]) -> String {
+    let mut text = format!("Resultados de la búsqueda '{}':\n", query);
+    for (i, r) in results.iter().enumerate() {
+        text.push_str(&format!("\n{}. {}\n   {}\n", i + 1, r.title, r.url));
+        if !r.snippet.is_empty() {
+            text.push_str(&format!("   {}\n", r.snippet));
+        }
+    }
+    text.push_str("\nUsa read_webpage con la URL más relevante para leer su contenido.");
+    text
+}
+
+fn truncate_page(url: &str, text: &str) -> String {
+    let body = if text.chars().count() > MAX_PAGE_CHARS {
+        format!("{}\n... [página truncada a {} caracteres]", text.chars().take(MAX_PAGE_CHARS).collect::<String>(), MAX_PAGE_CHARS)
+    } else {
+        text.to_string()
+    };
+    format!("Contenido de {}:\n{}", url, body)
+}
+
+/// Solo se permiten páginas públicas: evita que el modelo consulte servicios del propio
+/// equipo o de la red local (localhost, 127.x, 10.x, 192.168.x...).
+fn check_public_url(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("URL no válida: {}", url))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(anyhow::anyhow!("Solo se permiten URLs http o https"));
+    }
+    let blocked = match parsed.host() {
+        None => true,
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.to_lowercase();
+            domain == "localhost" || domain.ends_with(".localhost") || domain.ends_with(".local")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+    };
+    if blocked {
+        return Err(anyhow::anyhow!("No se permite leer direcciones locales o privadas: {}", url));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResult {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Extrae los resultados de la página HTML de DuckDuckGo, omitiendo los anuncios.
+pub fn parse_duckduckgo_results(html: &str, max_results: usize) -> Vec<SearchResult> {
+    let document = Html::parse_document(html);
+    let result_selector = Selector::parse("div.result").unwrap();
+    let link_selector = Selector::parse("a.result__a").unwrap();
+    let snippet_selector = Selector::parse(".result__snippet").unwrap();
+    let clean = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    document.select(&result_selector)
+        .filter(|r| !r.value().classes().any(|c| c == "result--ad"))
+        .filter_map(|r| {
+            let link = r.select(&link_selector).next()?;
+            let url = decode_duckduckgo_url(link.value().attr("href")?)?;
+            Some(SearchResult {
+                title: clean(link.text().collect()),
+                url,
+                snippet: r.select(&snippet_selector).next().map(|s| clean(s.text().collect())).unwrap_or_default(),
+            })
+        })
+        .take(max_results)
+        .collect()
+}
+
+/// DuckDuckGo enlaza a "//duckduckgo.com/l/?uddg=<url codificada>&rut=..."; devuelve la URL real.
+fn decode_duckduckgo_url(href: &str) -> Option<String> {
+    if href.starts_with("http://") || href.starts_with("https://") {
+        return Some(href.to_string());
+    }
+    let encoded = href.split_once("uddg=")?.1.split('&').next()?;
+    let url = urlencoding::decode(encoded).ok()?.into_owned();
+    (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"<div id="links" class="results">
+      <div class="result results_links results_links_deep result--ad">
+        <h2 class="result__title"><a class="result__a" href="https://anuncio.example.com">Anuncio</a></h2>
+      </div>
+      <div class="result results_links results_links_deep web-result ">
+        <h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Ftokio%2Flatest%2Ftokio%2Fmacro.select.html&amp;rut=abc">select in tokio -
+          Rust - Docs.rs</a></h2>
+        <a class="result__snippet" href="x">Waits on multiple <b>concurrent</b> branches.</a>
+      </div>
+      <div class="result results_links results_links_deep web-result ">
+        <h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ftokio.rs%2Ftokio%2Ftutorial%2Fselect&amp;rut=def">Select | Tokio</a></h2>
+      </div>
+    </div>"#;
+
+    #[test]
+    fn parses_results_skipping_ads() {
+        let results = parse_duckduckgo_results(SAMPLE, 5);
+        assert_eq!(results, vec![
+            SearchResult {
+                title: "select in tokio - Rust - Docs.rs".into(),
+                url: "https://docs.rs/tokio/latest/tokio/macro.select.html".into(),
+                snippet: "Waits on multiple concurrent branches.".into(),
+            },
+            SearchResult { title: "Select | Tokio".into(), url: "https://tokio.rs/tokio/tutorial/select".into(), snippet: String::new() },
+        ]);
+        assert_eq!(parse_duckduckgo_results(SAMPLE, 1).len(), 1);
+        assert!(parse_duckduckgo_results("<html></html>", 5).is_empty());
+    }
+
+    #[test]
+    fn detects_duckduckgo_challenge_page() {
+        assert!(is_duckduckgo_challenge(202, ""));
+        assert!(is_duckduckgo_challenge(200, r#"<div class="anomaly-modal__box">"#));
+        assert!(!is_duckduckgo_challenge(200, SAMPLE));
+    }
+
+    #[tokio::test]
+    async fn stops_searching_while_throttled() {
+        search_state().lock().unwrap().blocked_until = Some(Instant::now() + Duration::from_secs(60));
+        let output = execute_web_tool(&WebScraper::new(), WEB_SEARCH_TOOL, &serde_json::json!({ "query": "tokio" })).await;
+        search_state().lock().unwrap().blocked_until = None;
+        assert!(output.starts_with("Error: DuckDuckGo está limitando"), "{}", output);
+        assert!(output.contains("No vuelvas a llamar a web_search"));
+    }
+
+    #[test]
+    fn blocks_local_and_private_urls() {
+        assert!(check_public_url("https://docs.rs/tokio").is_ok());
+        assert!(check_public_url("http://localhost:11434/api/tags").is_err());
+        assert!(check_public_url("http://127.0.0.1:8080").is_err());
+        assert!(check_public_url("http://192.168.1.1/admin").is_err());
+        assert!(check_public_url("http://[::1]/").is_err());
+        assert!(check_public_url("file:///etc/passwd").is_err());
+        assert!(check_public_url("no es una url").is_err());
+    }
+
+    #[test]
+    fn formats_results_and_truncates_pages() {
+        let results = parse_duckduckgo_results(SAMPLE, 5);
+        let text = format_search_results("tokio select", &results);
+        assert!(text.contains("1. select in tokio - Rust - Docs.rs\n   https://docs.rs/tokio/latest/tokio/macro.select.html\n   Waits on"));
+        assert!(text.contains("2. Select | Tokio"));
+        let long = "a".repeat(MAX_PAGE_CHARS + 10);
+        assert!(truncate_page("https://x.com", &long).ends_with("[página truncada a 12000 caracteres]"));
+    }
+
+    #[test]
+    fn decodes_redirect_urls() {
+        assert_eq!(decode_duckduckgo_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.com%2Fb%3Fc%3D1&rut=x").as_deref(), Some("https://a.com/b?c=1"));
+        assert_eq!(decode_duckduckgo_url("https://directo.com").as_deref(), Some("https://directo.com"));
+        assert_eq!(decode_duckduckgo_url("/otra/ruta"), None);
     }
 }

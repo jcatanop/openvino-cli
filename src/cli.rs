@@ -2,19 +2,29 @@ use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use colored::*;
-use futures_util::StreamExt;
+use std::collections::HashSet;
 use chrono::Local;
 
-use crate::ollama::{OllamaClient, ChatRequest, Message, ModelInfo};
+use crate::ollama::{AgentMessage, OllamaClient, Message, ModelInfo};
 use crate::rag::RAGSystem;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
-use crate::agent::{Agent, AgentsConfig, load_config, parse_config, DEFAULT_AGENTS, split_agent_task, ConsoleApprover, AGENTS_FILE};
-use crate::tools::{Workspace, REVIEW_TOOL};
+use crate::agent::{parse_text_tool_calls, Agent, AgentsConfig, load_config, parse_config, DEFAULT_AGENTS, split_agent_task, ConsoleApprover, AGENTS_FILE};
+use crate::tools::{self, Workspace, READ_WEBPAGE_TOOL, REVIEW_TOOL, WEB_SEARCH_TOOL};
+use crate::web_scraper::{execute_web_tool, is_web_tool};
 use crate::orchestrator;
 use crate::benchmark;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
+/// Rondas de búsqueda web como máximo antes de pedir al modelo que responda
+const MAX_CHAT_WEB_ROUNDS: usize = 4;
+
+const CHAT_WEB_PROMPT: &str = "Tienes herramientas para buscar en internet (web_search) y leer páginas web (read_webpage).
+Úsalas solo cuando la pregunta necesite información que no conoces con seguridad o que puede haber cambiado: \
+versiones recientes, documentación de librerías o frameworks, errores concretos, noticias o datos actuales. \
+Para conversación o preguntas generales que ya sabes responder, responde directamente sin buscar.
+Después de buscar, lee con read_webpage la página más relevante (preferiblemente la documentación oficial) antes de responder. \
+No inventes datos: si no encuentras la información, dilo. Responde en el idioma del usuario.";
 
 pub struct ModelCLI {
     pub client: OllamaClient,
@@ -24,6 +34,8 @@ pub struct ModelCLI {
     pub rag: RAGSystem,
     pub web_scraper: WebScraper,
     conversation_manager: ConversationManager,
+    /// Modelos que rechazaron las herramientas en esta sesión (no se les vuelven a ofrecer)
+    models_without_tools: HashSet<String>,
 }
 
 impl ModelCLI {
@@ -61,6 +73,7 @@ impl ModelCLI {
             rag,
             web_scraper: WebScraper::new(),
             conversation_manager: ConversationManager::new(),
+            models_without_tools: HashSet::new(),
         }
     }
 
@@ -111,39 +124,8 @@ impl ModelCLI {
             content: final_message,
         });
 
-        let request = ChatRequest {
-            model: self.model.clone(),
-            messages: self.messages.clone(),
-            stream: true,
-        };
-
         println!("{}", format!("\n🤖 {} está pensando...", self.model).bright_green());
-
-        let response = self.client.send_message(&request).await?;
-
-        let mut stream = response.bytes_stream();
-        let mut assistant_response = String::new();
-
-        print!("{} ", format!("{}:", self.model).bright_blue());
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if let Ok(text) = String::from_utf8(chunk.to_vec()) {
-                for line in text.lines() {
-                    if line.is_empty() { continue; }
-                    
-                    if let Ok(stream_resp) = serde_json::from_str::<crate::ollama::StreamResponse>(line) {
-                        if let Some(msg) = stream_resp.message {
-                            assistant_response.push_str(&msg.content);
-                            print!("{}", msg.content);
-                            io::stdout().flush()?;
-                        }
-                    }
-                }
-            }
-        }
-
-        println!();
+        let assistant_response = self.answer_with_web_tools().await?;
         self.append_to_log(&self.model, &assistant_response)?;
 
         self.messages.push(Message {
@@ -157,6 +139,100 @@ impl ModelCLI {
         }
 
         Ok(())
+    }
+
+    /// Obtiene la respuesta del modelo al historial actual, mostrándola a medida que llega.
+    /// Si la búsqueda web está activada y el modelo admite herramientas, puede buscar en
+    /// internet y leer páginas antes de responder; las fuentes se añaden al final.
+    async fn answer_with_web_tools(&mut self) -> Result<String> {
+        let mut tools = if self.web_tools_enabled() && !self.models_without_tools.contains(&self.model) {
+            tools::definitions_for(&[WEB_SEARCH_TOOL.to_string(), READ_WEBPAGE_TOOL.to_string()])
+        } else {
+            Vec::new()
+        };
+        let mut request: Vec<AgentMessage> = self.messages.iter().map(|m| AgentMessage::new(&m.role, &m.content)).collect();
+        let mut sources: Vec<String> = Vec::new();
+        let mut rounds = 0;
+
+        let answer = loop {
+            // En la última ronda no se ofrecen herramientas, para que el modelo responda
+            let offered = if rounds < MAX_CHAT_WEB_ROUNDS { tools.clone() } else { Vec::new() };
+            let mut messages = Vec::new();
+            if !offered.is_empty() {
+                messages.push(AgentMessage::new("system", CHAT_WEB_PROMPT));
+            }
+            messages.extend(request.iter().cloned());
+
+            let label = format!("{}:", self.model).bright_blue().to_string();
+            let mut header_shown = false;
+            let result = self.client.chat_stream(&self.model, &messages, &offered, |text| {
+                if !header_shown {
+                    print!("{} ", label);
+                    header_shown = true;
+                }
+                print!("{}", text);
+                let _ = io::stdout().flush();
+            }).await;
+            if header_shown {
+                println!();
+            }
+            let reply = match result {
+                Err(e) if !offered.is_empty() && OllamaClient::is_tools_unsupported(&e) => {
+                    println!("{}", format!("ℹ️  {} no admite herramientas: responde sin buscar en internet.", self.model).bright_black());
+                    self.models_without_tools.insert(self.model.clone());
+                    tools.clear();
+                    continue;
+                }
+                other => other?,
+            };
+
+            let mut calls = reply.tool_calls.clone();
+            if calls.is_empty() && !offered.is_empty() {
+                calls = parse_text_tool_calls(&reply.content).into_iter().filter(|c| is_web_tool(&c.function.name)).collect();
+            }
+            if calls.is_empty() {
+                break reply.content;
+            }
+
+            rounds += 1;
+            request.push(AgentMessage { tool_calls: calls.clone(), ..reply });
+            for call in calls {
+                let name = call.function.name;
+                let args = call.function.arguments;
+                let output = if is_web_tool(&name) {
+                    execute_web_tool(&self.web_scraper, &name, &args).await
+                } else {
+                    format!("Error: la herramienta '{}' no está disponible en el chat", name)
+                };
+                let detail = args.get("query").or_else(|| args.get("url")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if name == READ_WEBPAGE_TOOL && !output.starts_with("Error") && !sources.contains(&detail) {
+                    sources.push(detail.clone());
+                }
+                if output.starts_with("Error") {
+                    println!("{}", format!("   ↳ {}", output.lines().next().unwrap_or("")).bright_red());
+                }
+                self.append_to_log(&format!("Herramienta {}", name), &detail)?;
+                request.push(AgentMessage::tool_result(&name, output));
+            }
+        };
+
+        if sources.is_empty() {
+            return Ok(answer);
+        }
+        let sources_text = format!("Fuentes consultadas:\n{}", sources.iter().map(|s| format!("- {}", s)).collect::<Vec<_>>().join("\n"));
+        println!("{}", sources_text.bright_black());
+        Ok(format!("{}\n\n{}", answer.trim_end(), sources_text))
+    }
+
+    /// Lee [chat] web_tools de agents.toml en cada mensaje, para que los cambios se apliquen sin reiniciar.
+    fn web_tools_enabled(&self) -> bool {
+        match load_config(Path::new(AGENTS_FILE)) {
+            Ok(config) => config.chat.web_tools,
+            Err(e) => {
+                println!("{}", format!("⚠️  No se pudo leer {} ({:#}); el chat responde sin búsqueda web.", AGENTS_FILE, e).bright_yellow());
+                false
+            }
+        }
     }
 
     pub async fn process_web_url(&mut self, url: &str, question: Option<&str>) -> Result<()> {

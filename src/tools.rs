@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use walkdir::WalkDir;
 
+pub use crate::web_scraper::{READ_WEBPAGE_TOOL, WEB_SEARCH_TOOL};
+
 const MAX_READ_CHARS: usize = 100_000;
 const MAX_OUTPUT_CHARS: usize = 8_000;
 const MAX_LISTED_FILES: usize = 300;
@@ -213,12 +215,26 @@ pub fn definitions() -> Vec<Value> {
             }),
             &["path"],
         ),
+        tool(
+            WEB_SEARCH_TOOL,
+            "Busca en internet (DuckDuckGo) y devuelve los primeros resultados con título, URL y resumen. Úsalo cuando necesites información que no conoces con seguridad o que puede haber cambiado: versiones recientes, APIs de librerías o frameworks, errores concretos.",
+            json!({ "query": { "type": "string", "description": "Términos de búsqueda; en inglés suelen dar mejores resultados técnicos" } }),
+            &["query"],
+        ),
+        tool(
+            READ_WEBPAGE_TOOL,
+            "Lee el texto de una página web pública (por ejemplo, un resultado de web_search o la documentación oficial de una librería).",
+            json!({ "url": { "type": "string", "description": "URL completa, empezando por http:// o https://" } }),
+            &["url"],
+        ),
     ]
 }
 
 /// Herramienta de revisión visual; la ejecuta el agente porque necesita un modelo con visión.
 pub const REVIEW_TOOL: &str = "review_visual";
-pub const TOOL_NAMES: [&str; 5] = ["list_files", "read_file", "write_file", "run_command", REVIEW_TOOL];
+pub const TOOL_NAMES: [&str; 7] = [
+    "list_files", "read_file", "write_file", "run_command", REVIEW_TOOL, WEB_SEARCH_TOOL, READ_WEBPAGE_TOOL,
+];
 
 pub fn is_known_tool(name: &str) -> bool {
     TOOL_NAMES.contains(&name)

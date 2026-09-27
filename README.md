@@ -12,6 +12,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 - [Chat e historial](#chat-e-historial)
 - [Documentos propios (RAG)](#documentos-propios-rag)
 - [Web y Wikipedia](#web-y-wikipedia)
+- [Búsqueda en internet automática](#búsqueda-en-internet-automática)
 - [Agentes](#agentes)
 - [Orquestador de proyectos](#orquestador-de-proyectos)
 - [Seguir trabajando en un proyecto existente](#seguir-trabajando-en-un-proyecto-existente)
@@ -118,6 +119,27 @@ La búsqueda compara **palabras**, no significados (TF-IDF). Por eso funciona me
 
 Las páginas que generan su contenido con JavaScript no se pueden leer, porque el programa no ejecuta JavaScript.
 
+## Búsqueda en internet automática
+
+Cuando le preguntas algo que no sabe con seguridad (la última versión de una librería, la API de un framework nuevo, un error concreto), el modelo puede **buscar en internet y leer páginas por su cuenta** antes de responder. Funciona en el chat y en los agentes `codigo` y `textos`.
+
+```
+Tú > Lee la documentación de https://docs.rs/tokio/latest/tokio/macro.select.html y explícame qué hace select!
+🌐 Accediendo a: https://docs.rs/tokio/latest/tokio/macro.select.html
+✅ Texto extraído: 26365 caracteres
+batiai/gemma4-e4b:q4: El macro select! espera la finalización de múltiples ramas...
+Fuentes consultadas:
+- https://docs.rs/tokio/latest/tokio/macro.select.html
+```
+
+- **Herramientas:** `web_search` busca en DuckDuckGo (sin registro ni clave) y `read_webpage` lee el texto de una página. El modelo decide cuándo usarlas; para conversación o preguntas generales responde sin buscar.
+- **Visibilidad:** cada búsqueda y cada página leída se muestran en pantalla y quedan en el log de la sesión. En el chat, las páginas leídas se listan al final de la respuesta como "Fuentes consultadas".
+- **Privacidad:** las búsquedas y las páginas leídas salen de tu equipo hacia internet. Para desactivarlo en el chat, pon `web_tools = false` en la sección `[chat]` de `agents.toml`; en los agentes, quita `web_search` y `read_webpage` de su lista `tools`.
+- **Seguridad:** `read_webpage` solo lee páginas públicas: rechaza `localhost` y direcciones de la red local.
+- **Modelos sin herramientas:** si el modelo del chat no admite herramientas, el programa lo detecta y responde sin buscar.
+- **Límites de DuckDuckGo:** DuckDuckGo no ofrece una API oficial y aplica una verificación anti-bots si detecta muchas búsquedas seguidas. El programa espera al menos 3 segundos entre búsquedas y, si aparece la verificación, deja de buscar durante 2 minutos y se lo indica al modelo, que responde con lo que sabe y avisa de que no pudo verificarlo. El bloqueo de DuckDuckGo puede durar más que esos 2 minutos.
+- **Historial:** en el chat, el contenido de las páginas leídas no se guarda en el historial; solo la respuesta del modelo y la lista de fuentes.
+
 ## Agentes
 
 Un agente es un **rol**: unas instrucciones, un modelo y un conjunto de herramientas. Los agentes trabajan dentro de la carpeta `./workspace` y no pueden leer ni escribir fuera de ella (se rechazan rutas absolutas, `..` y enlaces simbólicos que apunten afuera).
@@ -126,8 +148,8 @@ Agentes incluidos por defecto:
 
 | id | Rol | Herramientas |
 |---|---|---|
-| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual` |
-| `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file` |
+| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `web_search`, `read_webpage` |
+| `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage` |
 | `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual` |
 
 Herramientas disponibles:
@@ -139,6 +161,8 @@ Herramientas disponibles:
 | `write_file` | Crea o reemplaza un archivo **(pide confirmación)** |
 | `run_command` | Ejecuta un comando de shell en el workspace, con un límite de 5 minutos **(pide confirmación)** |
 | `review_visual` | Convierte un `.svg` o `.html` en imagen y un modelo con visión la revisa; el agente recibe sus observaciones y corrige. Máximo 2 revisiones por archivo |
+| `web_search` | Busca en internet (DuckDuckGo) y devuelve títulos, URLs y resúmenes |
+| `read_webpage` | Lee el texto de una página web pública |
 
 Ejemplos:
 
@@ -214,6 +238,10 @@ Recomendaciones:
 `agents.toml` define el orquestador, el revisor visual y los agentes. Los cambios se aplican sin reiniciar el programa. Si el archivo no existe, se usa la configuración incluida en el programa.
 
 ```toml
+# Chat normal: búsqueda en internet automática
+[chat]
+web_tools = true
+
 # Modelo que planifica /project
 [orchestrator]
 model = "batiai/gemma4-e4b:q4"
@@ -287,7 +315,7 @@ src/
 ├── cli.rs           # Sesión de chat, selección de modelo y comandos de agentes
 ├── ollama.rs        # Cliente de la API de Ollama (chat, herramientas, métricas)
 ├── rag.rs           # Carga de documentos y búsqueda TF-IDF
-├── web_scraper.rs   # Lectura de páginas web y Wikipedia
+├── web_scraper.rs   # Lectura de páginas web, Wikipedia y búsqueda en DuckDuckGo
 ├── persistence.rs   # Guardado y carga de conversaciones
 ├── agent.rs         # Agentes: configuración y bucle de herramientas
 ├── tools.rs         # Herramientas y límites del workspace
@@ -308,5 +336,6 @@ Para ejecutar los tests: `cargo test`.
 - **Proyectos grandes:** al continuar un proyecto, el orquestador ve solo el inicio de cada archivo (unos 12.000 caracteres en total), así que en proyectos con muchos archivos puede no ver todo el contexto.
 - **Calidad con modelos pequeños:** en CPU conviene usar modelos pequeños, que a veces ignoran instrucciones o producen diseños sencillos. La revisión visual ayuda, pero no lo resuelve del todo.
 - **RAG por palabras:** la búsqueda no entiende sinónimos ni otros idiomas.
-- **Páginas con JavaScript:** `/web` no puede leerlas.
+- **Páginas con JavaScript:** `/web` y `read_webpage` no pueden leerlas (por ejemplo, crates.io); la documentación estática como docs.rs sí funciona.
+- **Búsqueda web:** depende de que DuckDuckGo no bloquee las consultas; con muchas búsquedas seguidas puede bloquearlas durante un rato.
 - **Ejecución secuencial:** los agentes trabajan uno tras otro, no en paralelo.

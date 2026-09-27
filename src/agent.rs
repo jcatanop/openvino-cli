@@ -8,7 +8,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::ollama::{AgentMessage, FunctionCall, OllamaClient, ToolCall};
-use crate::tools::{self, Approver, Workspace, REVIEW_TOOL};
+use crate::tools::{self, Approver, Workspace, REVIEW_TOOL, WEB_SEARCH_TOOL};
+use crate::web_scraper::{execute_web_tool, is_web_tool, WebScraper};
 use crate::vision::{self, VisionConfig};
 
 const MAX_STEPS: usize = 25;
@@ -28,6 +29,11 @@ Reglas:
 - Si una herramienta devuelve un error, corrige el problema y vuelve a intentarlo.
 - Cuando termines, responde sin llamar herramientas con un resumen breve de lo que hiciste, en español.";
 
+/// Se añade a las reglas de los agentes que pueden buscar en internet.
+pub const WEB_RULES: &str = "- Si necesitas información que no conoces con seguridad (por ejemplo, la API de una librería o framework reciente, \
+o un error concreto), búscala con web_search y lee la documentación oficial con read_webpage antes de escribir código. \
+No inventes funciones ni parámetros.";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsConfig {
@@ -35,8 +41,29 @@ pub struct AgentsConfig {
     pub orchestrator: OrchestratorConfig,
     /// Modelo con visión para la herramienta review_visual
     pub vision: Option<VisionConfig>,
+    #[serde(default)]
+    pub chat: ChatConfig,
     #[serde(rename = "agent", default)]
     pub agents: Vec<Agent>,
+}
+
+/// Opciones del chat normal.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatConfig {
+    /// El modelo del chat puede buscar en internet (web_search y read_webpage)
+    #[serde(default = "default_true")]
+    pub web_tools: bool,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self { web_tools: true }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -111,7 +138,12 @@ pub fn split_agent_task<'a>(agents: &'a [Agent], input: &'a str) -> (&'a Agent, 
 
 impl Agent {
     fn system_prompt(&self) -> String {
-        format!("{}\n\n{}", self.prompt.trim(), COMMON_RULES)
+        let mut prompt = format!("{}\n\n{}", self.prompt.trim(), COMMON_RULES);
+        if self.tools.iter().any(|t| t == WEB_SEARCH_TOOL) {
+            prompt.push('\n');
+            prompt.push_str(WEB_RULES);
+        }
+        prompt
     }
 
     /// Ejecuta una tarea: el modelo pide herramientas, se ejecutan y se le devuelven los
@@ -131,6 +163,7 @@ impl Agent {
             AgentMessage::new("user", task),
         ];
         let mut reviews: HashMap<String, usize> = HashMap::new();
+        let scraper = WebScraper::new();
 
         for step in 1..=MAX_STEPS {
             println!("{}", format!("⏳ [{}] paso {}: {} está pensando...", self.name, step, model).bright_black());
@@ -158,6 +191,8 @@ impl Agent {
                     format!("Error: no tienes permiso para usar '{}'. Herramientas disponibles: {}", name, self.tools.join(", "))
                 } else if let Some(refusal) = review_limit_reached(&mut reviews, &name, &arguments) {
                     refusal
+                } else if is_web_tool(&name) {
+                    execute_web_tool(&scraper, &name, &arguments).await
                 } else if name == REVIEW_TOOL {
                     let started = Instant::now();
                     let feedback = vision::review(client, vision_config, workspace, &arguments).await;
@@ -293,6 +328,7 @@ mod tests {
         assert_eq!(ids, vec!["codigo", "textos", "diseno"]);
         assert!(config.orchestrator.model.is_some());
         assert!(config.agents.iter().all(|a| !a.description.is_empty()));
+        assert!(config.chat.web_tools);
     }
 
     #[test]
@@ -305,6 +341,9 @@ mod tests {
         let ok = parse_config(&agent("a", "\"read_file\"")).unwrap();
         assert_eq!(ok.agents[0].model, None);
         assert_eq!(ok.orchestrator.model, None);
+        assert!(ok.chat.web_tools, "la búsqueda web está activada si no se configura");
+        let off = parse_config(&format!("[chat]\nweb_tools = false\n{}", agent("a", ""))).unwrap();
+        assert!(!off.chat.web_tools);
     }
 
     #[test]

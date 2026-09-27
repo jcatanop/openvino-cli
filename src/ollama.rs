@@ -1,12 +1,6 @@
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Serialize)]
-pub struct ChatRequest {
-    pub model: String,
-    pub messages: Vec<Message>,
-    pub stream: bool,
-}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Message {
@@ -14,9 +8,63 @@ pub struct Message {
     pub content: String,
 }
 
+/// Una línea de la respuesta en streaming de Ollama.
 #[derive(Debug, Deserialize)]
-pub struct StreamResponse {
-    pub message: Option<Message>,
+struct StreamChunk {
+    message: Option<AgentMessage>,
+    error: Option<String>,
+}
+
+/// Reconstruye la respuesta en streaming de Ollama. Guarda los bytes hasta tener líneas
+/// completas: un fragmento de red puede cortar una línea JSON o un carácter UTF-8 (á, ñ...).
+#[derive(Default)]
+pub struct StreamAccumulator {
+    buffer: Vec<u8>,
+    pub reply: AgentMessage,
+}
+
+impl StreamAccumulator {
+    /// Añade bytes recibidos y devuelve el texto nuevo que se puede mostrar.
+    pub fn push(&mut self, bytes: &[u8]) -> anyhow::Result<String> {
+        self.buffer.extend_from_slice(bytes);
+        let mut text = String::new();
+        while let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
+            text.push_str(&self.apply_line(&line)?);
+        }
+        Ok(text)
+    }
+
+    /// Procesa lo que quede sin salto de línea final y devuelve el mensaje completo.
+    pub fn finish(mut self) -> anyhow::Result<(AgentMessage, String)> {
+        let rest = std::mem::take(&mut self.buffer);
+        let text = self.apply_line(&rest)?;
+        Ok((self.reply, text))
+    }
+
+    fn apply_line(&mut self, line: &[u8]) -> anyhow::Result<String> {
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim();
+        if line.is_empty() {
+            return Ok(String::new());
+        }
+        let chunk: StreamChunk = serde_json::from_str(line)?;
+        if let Some(error) = chunk.error {
+            anyhow::bail!("Ollama: {}", error);
+        }
+        let Some(message) = chunk.message else { return Ok(String::new()) };
+        self.reply.role = message.role;
+        self.reply.content.push_str(&message.content);
+        self.reply.tool_calls.extend(message.tool_calls);
+        Ok(message.content)
+    }
+}
+
+/// Mensaje de error de Ollama ({"error": "..."}) o el cuerpo completo si no tiene ese formato.
+fn error_reason(body: String) -> String {
+    serde_json::from_str::<serde_json::Value>(&body).ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+        .unwrap_or(body)
 }
 
 /// Mensaje de una conversación con herramientas (tool calling).
@@ -131,12 +179,42 @@ impl OllamaClient {
         }
     }
 
-    pub async fn send_message(&self, request: &ChatRequest) -> Result<reqwest::Response, reqwest::Error> {
-        self.client
-            .post(&self.api_url)
-            .json(request)
-            .send()
-            .await
+    /// Envía una conversación en streaming. `on_text` recibe cada fragmento de texto a medida
+    /// que llega; al final se devuelve el mensaje completo, con las llamadas a herramientas.
+    pub async fn chat_stream(
+        &self,
+        model: &str,
+        messages: &[AgentMessage],
+        tools: &[serde_json::Value],
+        mut on_text: impl FnMut(&str),
+    ) -> anyhow::Result<AgentMessage> {
+        let mut body = serde_json::json!({ "model": model, "messages": messages, "stream": true });
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(tools);
+        }
+        let response = self.client.post(&self.api_url).json(&body).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("Ollama respondió {}: {}", status, error_reason(response.text().await?));
+        }
+        let mut stream = response.bytes_stream();
+        let mut accumulator = StreamAccumulator::default();
+        while let Some(chunk) = stream.next().await {
+            let text = accumulator.push(&chunk?)?;
+            if !text.is_empty() {
+                on_text(&text);
+            }
+        }
+        let (reply, text) = accumulator.finish()?;
+        if !text.is_empty() {
+            on_text(&text);
+        }
+        Ok(reply)
+    }
+
+    /// Ollama rechaza las herramientas con este error si el modelo no las admite.
+    pub fn is_tools_unsupported(error: &anyhow::Error) -> bool {
+        error.to_string().contains("does not support tools")
     }
 
     /// Envía una conversación y devuelve la respuesta completa, sin streaming, para poder leer
@@ -183,10 +261,7 @@ impl OllamaClient {
         let text = response.text().await?;
         if !status.is_success() {
             // Ollama explica el motivo en {"error": "..."}, p. ej. si el modelo no soporta herramientas
-            let reason = serde_json::from_str::<serde_json::Value>(&text).ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-                .unwrap_or(text);
-            anyhow::bail!("Ollama respondió {}: {}", status, reason);
+            anyhow::bail!("Ollama respondió {}: {}", status, error_reason(text));
         }
         let response = serde_json::from_str::<ToolChatResponse>(&text)?;
         Ok((response.message, response.stats))
@@ -234,6 +309,36 @@ impl OllamaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_accumulator_handles_split_lines_and_characters() {
+        let stream = "{\"message\":{\"role\":\"assistant\",\"content\":\"Canción \"}}\n{\"message\":{\"role\":\"assistant\",\"content\":\"española\"}}\n";
+        let bytes = stream.as_bytes();
+        // Cortar dentro de la "ó" (2 bytes en UTF-8) y en mitad de la segunda línea JSON
+        let cut_in_char = stream.find('ó').unwrap() + 1;
+        let cut_in_line = stream.rfind("espa").unwrap();
+        let mut acc = StreamAccumulator::default();
+        let mut shown = String::new();
+        for part in [&bytes[..cut_in_char], &bytes[cut_in_char..cut_in_line], &bytes[cut_in_line..]] {
+            shown.push_str(&acc.push(part).unwrap());
+        }
+        let (reply, rest) = acc.finish().unwrap();
+        shown.push_str(&rest);
+        assert_eq!(shown, "Canción española");
+        assert_eq!(reply.content, "Canción española");
+        assert_eq!(reply.role, "assistant");
+    }
+
+    #[test]
+    fn stream_accumulator_collects_tool_calls_and_errors() {
+        let mut acc = StreamAccumulator::default();
+        acc.push(br#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"web_search","arguments":{"query":"tokio"}}}]}}"#).unwrap();
+        let (reply, _) = acc.finish().unwrap();
+        assert_eq!(reply.tool_calls[0].function.name, "web_search");
+
+        let mut acc = StreamAccumulator::default();
+        assert!(acc.push(b"{\"error\":\"model not found\"}\n").is_err());
+    }
 
     #[test]
     fn excludes_embedding_only_models_and_sorts() {
