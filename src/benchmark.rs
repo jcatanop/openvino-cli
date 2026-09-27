@@ -393,7 +393,7 @@ pub fn roles(config: &AgentsConfig) -> Vec<Role> {
     }];
     for agent in &config.agents {
         let main_skill = match agent.id.as_str() {
-            "codigo" => Skill::Code,
+            "codigo" | "datos" => Skill::Code,
             "diseno" => Skill::Design,
             _ => Skill::Text,
         };

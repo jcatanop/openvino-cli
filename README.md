@@ -14,6 +14,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 - [Web y Wikipedia](#web-y-wikipedia)
 - [Búsqueda en internet automática](#búsqueda-en-internet-automática)
 - [Consejo: debatir una idea desde varios roles](#consejo-debatir-una-idea-desde-varios-roles)
+- [Análisis de datos: CSV, Excel y extractos bancarios (OFX)](#análisis-de-datos-csv-excel-y-extractos-bancarios-ofx)
 - [Skills](#skills)
 - [Agentes](#agentes)
 - [Orquestador de proyectos](#orquestador-de-proyectos)
@@ -102,6 +103,8 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/web <URL> \| <pregunta>` | Lee una página web y responde la pregunta con su contenido |
 | `/wiki <término>` | Busca en Wikipedia en español |
 | `/image <ruta> \| <pregunta>` | Pregunta al modelo con visión sobre una imagen |
+| `/data <archivo> \| <pregunta>` | Analiza datos (CSV, Excel, OFX) con un agente que escribe y ejecuta Python |
+| `/data setup` | Instala pandas y matplotlib en un entorno propio para `/data` |
 | **Agentes** | |
 | `/agents` | Lista los agentes configurados y si su modelo está instalado |
 | `/agent [id] <tarea>` | Encarga una tarea a un agente; sin `id`, usa el primero de `agents.toml` |
@@ -367,6 +370,38 @@ model = "llama3.1:8b"              # opcional: otro modelo para este miembro
 - **Cifras:** los modelos pueden inventar datos. Se les pide marcar como SUPUESTO cualquier cifra que no venga de ti, y el informe los reúne en "Supuestos a validar"; compruébalos antes de tomar decisiones.
 - **Legal y finanzas:** el consejo ayuda a detectar temas a revisar, pero no sustituye el asesoramiento de un profesional.
 
+## Análisis de datos: CSV, Excel y extractos bancarios (OFX)
+
+`/data <archivo> | <pregunta>` analiza tus datos con un **agente analista que escribe y ejecuta scripts de Python**: las cifras de la respuesta salen de lo que calculan esos scripts, no de la memoria del modelo.
+
+```
+Tú > /data ~/Descargas/extracto.ofx | ¿Cuánto gasté cada mes y cuál fue mi mayor gasto sin contar el alquiler?
+📊 extracto → data/extracto.csv (16 filas, 6 columnas)
+   Cuenta: ES7600491234567890 · Moneda: EUR · Saldo contable: 1427.82 a fecha 2026-02-28
+🔧 write_file(data/analisis_gasto_mensual.py)
+🔧 run_command(python3 data/analisis_gasto_mensual.py)
+Analista de datos: Total gastado en 2026-01: 1217.84 EUR · 2026-02: 1454.34 EUR
+                   Mayor gasto sin alquiler: 310.00 EUR (SEGURO COCHE, 2026-02-24)
+```
+
+**Formatos:**
+
+| Formato | Cómo se lee |
+|---|---|
+| `.csv`, `.tsv` | Detecta el separador (coma, punto y coma o tabulador) y la codificación |
+| `.xlsx`, `.xls`, `.ods` | Cada hoja se convierte en una tabla; las fechas se conservan como fechas |
+| `.ofx`, `.qfx` | Extractos bancarios y de tarjeta (OFX 1.x y 2.x): una fila por movimiento con fecha, importe, tipo, descripción, concepto e id; además muestra la cuenta, la moneda y el saldo |
+
+**Cómo funciona:**
+
+1. El programa convierte el archivo en CSV limpios en `workspace/data/` y calcula un **perfil** de cada tabla: columnas, tipo (número, fecha o texto), sumas, mínimos, máximos y filas de ejemplo. Así el analista conoce los datos antes de escribir código.
+2. El agente `datos` escribe un script en `workspace/data/analisis_<tema>.py`, lo ejecuta (te pide confirmación, o responde `t` para aprobar todo) y, si falla, lo corrige.
+3. Responde con los resultados, cómo los calculó y los supuestos que hizo. La respuesta queda en la conversación.
+
+Sin pregunta, hace un análisis general. El agente se configura como los demás, en la sección `id = "datos"` de `agents.toml`.
+
+**Gráficos y análisis avanzados (opcional):** por defecto el analista usa solo la biblioteca estándar de Python (sumas, medias, agrupaciones). Para usar `pandas` y generar gráficos con `matplotlib`, ejecuta `/data setup`: crea un entorno de Python propio del programa en `./.venv-data` (no modifica el Python del sistema) e instala ambos desde PyPI, unos 60-80 MB. Te pide confirmación antes de descargar nada. Los gráficos se guardan en `workspace/data/graficos/`.
+
 ## Skills
 
 Los skills son paquetes de instrucciones (y opcionalmente scripts, documentación y plantillas) que enseñan al modelo a hacer una tarea concreta. El programa usa el formato abierto [Agent Skills](https://agentskills.io/specification), así que puedes usar skills descargados de internet o crear los tuyos.
@@ -480,6 +515,7 @@ Agentes incluidos por defecto:
 | `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `web_search`, `read_webpage`, `search_library`, `activate_skill`, `read_skill_file`, `run_skill_script` |
 | `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage`, `search_library`, `activate_skill`, `read_skill_file` |
 | `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual`, `search_library`, `activate_skill`, `read_skill_file` |
+| `datos` | Analiza datos escribiendo y ejecutando Python (lo usa `/data`) | `list_files`, `read_file`, `write_file`, `run_command` |
 
 Herramientas disponibles:
 
@@ -650,6 +686,7 @@ src/
 ├── rag.rs           # Extracción de texto de documentos y búsqueda TF-IDF
 ├── ocr.rs           # OCR con tesseract para PDF escaneados e imágenes
 ├── export.rs        # /export: Markdown a Word, PDF, ODT o HTML
+├── data.rs          # /data: lectura de CSV, Excel y OFX, y perfil de las tablas
 ├── library.rs       # Biblioteca: documentos y páginas guardadas entre sesiones
 ├── web_scraper.rs   # Lectura de páginas web, Wikipedia y búsqueda en DuckDuckGo
 ├── browser.rs       # Firefox sin ventana (WebDriver BiDi) para páginas con JavaScript

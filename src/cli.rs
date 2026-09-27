@@ -16,6 +16,7 @@ use crate::skill_review;
 use crate::council;
 use crate::export;
 use crate::memory;
+use crate::data;
 use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
 use crate::chat_log;
@@ -28,6 +29,10 @@ const IMAGE_SYSTEM_PROMPT: &str = "Analizas imágenes para el usuario. Responde 
 'Datos de la imagen' con TODOS los textos, cifras y etiquetas visibles (por ejemplo, el valor de cada barra de un gráfico \
 o cada fila de una tabla), para que se pueda seguir trabajando con ellos sin ver la imagen. No inventes datos que no se vean. \
 Responde en español.";
+const DATA_AGENT: &str = "datos";
+const DATA_DEFAULT_QUESTION: &str = "Haz un análisis general: resume los datos, calcula los totales y las cifras clave, \
+identifica tendencias o patrones y destaca lo más relevante.";
+
 const IMAGE_DEFAULT_QUESTION: &str = "Describe esta imagen con detalle. Si contiene texto, transcríbelo. \
 Si es un gráfico o una tabla, explica qué datos muestra. Responde en español.";
 
@@ -597,6 +602,100 @@ impl ModelCLI {
             },
             Err(_) => println!("{}", "Uso: /forget <número> (ver /memory) o /forget all".bright_yellow()),
         }
+    }
+
+    /// "/data <archivo> | <pregunta>": prepara los datos (CSV, Excel, OFX) y el agente analista
+    /// responde escribiendo y ejecutando Python. "/data setup" instala pandas y matplotlib.
+    pub async fn analyze_data(&mut self, argument: &str) -> Result<()> {
+        let argument = argument.trim();
+        if argument == "setup" {
+            return self.setup_data_environment().await;
+        }
+        let (path_text, question) = match argument.split_once('|') {
+            Some((path, question)) => (path.trim(), question.trim()),
+            None => (argument, ""),
+        };
+        if path_text.is_empty() {
+            anyhow::bail!("Uso: /data <archivo csv|xlsx|ods|ofx> | <pregunta>   o   /data setup");
+        }
+        let path = expand_home(path_text);
+        anyhow::ensure!(path.is_file(), "No existe '{}'", path.display());
+        let question = if question.is_empty() { DATA_DEFAULT_QUESTION } else { question };
+
+        let config = load_config(Path::new(AGENTS_FILE))?;
+        let agent = config.agents.iter().find(|a| a.id == DATA_AGENT)
+            .with_context(|| format!("Falta el agente '{}' en {}", DATA_AGENT, AGENTS_FILE))?;
+        let model = agent.model.clone().unwrap_or_else(|| self.model.clone());
+        self.ensure_model_installed(&model, &agent.name).await?;
+
+        // 1. Preparar los datos: CSV limpios en workspace/data y un perfil de cada tabla
+        let tables = data::load(&path)?;
+        let data_dir = Path::new(WORKSPACE_DIR).join(data::DATA_DIR);
+        let mut profiles = Vec::new();
+        println!("{}", format!("📊 {}:", path.display()).bright_yellow());
+        for table in &tables {
+            let csv = data::write_csv(table, &data_dir)?;
+            let relative = Path::new(data::DATA_DIR).join(csv.file_name().unwrap_or_default());
+            println!("{}", format!("   {} → {} ({} filas, {} columnas)", table.name, relative.display(), table.rows.len(), table.columns.len()).bright_black());
+            for note in &table.notes {
+                println!("{}", format!("   {}", note).bright_black());
+            }
+            profiles.push(data::profile(table, &relative));
+        }
+
+        // 2. El analista escribe y ejecuta los scripts
+        let python = data::python_command();
+        let libraries = data::has_analysis_libraries().await;
+        if !libraries {
+            println!("{}", "   (Sin pandas ni matplotlib: se usará Python estándar y no habrá gráficos. Para instalarlos: /data setup)".bright_black());
+        }
+        let briefing = format!(
+            "DATOS DEL USUARIO (perfil calculado por el programa):\n{}\n\
+             Ejecuta los scripts con: {} data/<script>.py\n\
+             Librerías disponibles: {}\n\n\
+             PREGUNTA DEL USUARIO: {}",
+            profiles.join("\n"), python,
+            if libraries { "pandas y matplotlib (y la biblioteca estándar de Python)" } else { "SOLO la biblioteca estándar de Python (csv, statistics, collections, datetime); NO hay pandas ni matplotlib" },
+            question
+        );
+        let workspace = Workspace::new(WORKSPACE_DIR)?;
+        println!("{}", format!("🤖 {} con {} (te pedirá confirmación para escribir y ejecutar los scripts)", agent.name, model).bright_green());
+        self.append_to_log(&format!("Usuario (/data {})", path.display()), question)?;
+        let summary = agent.run(&self.client, &model, &workspace, &briefing, config.vision.as_ref(),
+            &mut ConsoleApprover::new(), Some(&self.log_file)).await?;
+        println!("\n{} {}", format!("{}:", agent.name).bright_blue(), summary);
+        self.append_to_log(&agent.name, &summary)?;
+        self.messages.push(Message { role: "user".into(), content: format!("[Análisis de {}] {}", path.display(), question) });
+        self.messages.push(Message { role: "assistant".into(), content: summary });
+        Ok(())
+    }
+
+    /// "/data setup": crea un entorno de Python propio (.venv-data) con pandas y matplotlib.
+    async fn setup_data_environment(&self) -> Result<()> {
+        if data::has_analysis_libraries().await {
+            println!("{}", format!("✅ pandas y matplotlib ya están disponibles ({}).", data::python_command()).bright_green());
+            return Ok(());
+        }
+        println!("{}", "Se creará un entorno de Python propio del programa en ./.venv-data (no modifica el Python del sistema)".bright_yellow());
+        println!("{}", "y se descargarán desde PyPI pandas y matplotlib con sus dependencias (unos 60-80 MB).".bright_yellow());
+        if !ask_yes_no("¿Instalar?") {
+            println!("{}", "No se instaló nada. /data seguirá funcionando con Python estándar, sin gráficos.".bright_black());
+            return Ok(());
+        }
+        let venv = Path::new(data::VENV_DIR);
+        if !venv.join("bin/python").exists() {
+            let status = tokio::process::Command::new("python3").args(["-m", "venv"]).arg(venv).status().await
+                .context("No se pudo ejecutar python3 -m venv")?;
+            anyhow::ensure!(status.success(), "No se pudo crear el entorno ({}). En Debian/Ubuntu: sudo apt install python3-venv", venv.display());
+        }
+        let status = tokio::process::Command::new(venv.join("bin/pip"))
+            .args(["install", "--disable-pip-version-check", "pandas", "matplotlib"]).status().await
+            .context("No se pudo ejecutar pip")?;
+        anyhow::ensure!(status.success(), "pip no pudo instalar pandas y matplotlib (¿hay conexión a internet?)");
+        anyhow::ensure!(data::has_analysis_libraries().await, "La instalación terminó, pero pandas o matplotlib no se pueden importar");
+        println!("{}", "✅ Listo: /data usará pandas y podrá generar gráficos.".bright_green());
+        self.append_to_log("Sistema", "Instalados pandas y matplotlib en ./.venv-data")?;
+        Ok(())
     }
 
     /// "/export <archivo.md> [formato]" o "/export last [formato]": convierte a Word (por defecto),
@@ -1442,6 +1541,8 @@ impl ModelCLI {
         println!("{}  - Leer web y preguntar", "/web <URL> | <pregunta>".bright_cyan());
         println!("{}  - Buscar en Wikipedia", "/wiki <término>".bright_cyan());
         println!("{}  - Preguntar sobre una imagen (foto, captura, gráfico)", "/image <ruta> | <pregunta>".bright_cyan());
+        println!("{}  - Analizar datos (CSV, Excel, OFX) con Python", "/data <archivo> | <pregunta>".bright_cyan());
+        println!("{}  - Instalar pandas y matplotlib para /data", "/data setup".bright_cyan());
         println!("{}  - Listar agentes de agents.toml", "/agents".bright_cyan());
         println!("{}  - Encargar una tarea a un agente en ./workspace", "/agent [id] <tarea>".bright_cyan());
         println!("{}  - El orquestador reparte un proyecto nuevo entre los agentes", "/project <descripción>".bright_cyan());

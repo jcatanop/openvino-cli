@@ -25,3 +25,5 @@ url = "2"
 tokio-tungstenite = "0.24"
 libc = "0.2"
 serde_yaml = "0.9"
+csv = "1"
+calamine = { version = "0.36", features = ["chrono"] }

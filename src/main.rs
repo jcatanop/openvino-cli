@@ -17,6 +17,7 @@ mod council;
 mod ocr;
 mod export;
 mod memory;
+mod data;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -315,6 +316,12 @@ async fn main() -> Result<()> {
             }
             cmd if cmd == "/forget" || cmd.starts_with("/forget ") => {
                 cli.forget(cmd.trim_start_matches("/forget"));
+                continue;
+            }
+            cmd if cmd == "/data" || cmd.starts_with("/data ") => {
+                if let Err(e) = cli.analyze_data(cmd.trim_start_matches("/data")).await {
+                    println!("{}: {:#}", "Error".bright_red(), e);
+                }
                 continue;
             }
             "/library" => {
