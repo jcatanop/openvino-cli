@@ -4,4 +4,5 @@
 # Directories
 /chat_logs
 /doc_input
-/conversaciones/workspace
+/conversaciones
+/workspace
