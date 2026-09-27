@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use colored::*;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -12,6 +12,8 @@ use crate::tools::{self, Approver, Workspace, REVIEW_TOOL};
 use crate::vision::{self, VisionConfig};
 
 const MAX_STEPS: usize = 25;
+/// Cada revisión visual tarda 1-2 minutos en CPU y los modelos pequeños tienden a revisar sin fin
+const MAX_REVIEWS_PER_FILE: usize = 2;
 pub const AGENTS_FILE: &str = "./agents.toml";
 /// Configuración por defecto, usada si no existe agents.toml
 const DEFAULT_AGENTS: &str = include_str!("../agents.toml");
@@ -128,6 +130,7 @@ impl Agent {
             AgentMessage::new("system", self.system_prompt()),
             AgentMessage::new("user", task),
         ];
+        let mut reviews: HashMap<String, usize> = HashMap::new();
 
         for step in 1..=MAX_STEPS {
             println!("{}", format!("⏳ [{}] paso {}: {} está pensando...", self.name, step, model).bright_black());
@@ -153,6 +156,8 @@ impl Agent {
                 // El modelo puede intentar usar herramientas que no se le ofrecieron
                 let output = if !self.tools.contains(&name) {
                     format!("Error: no tienes permiso para usar '{}'. Herramientas disponibles: {}", name, self.tools.join(", "))
+                } else if let Some(refusal) = review_limit_reached(&mut reviews, &name, &arguments) {
+                    refusal
                 } else if name == REVIEW_TOOL {
                     let started = Instant::now();
                     let feedback = vision::review(client, vision_config, workspace, &arguments).await;
@@ -169,6 +174,23 @@ impl Agent {
 
         bail!("El agente no terminó tras {} pasos. Prueba a dividir la tarea en partes más pequeñas.", MAX_STEPS)
     }
+}
+
+/// Cuenta las revisiones visuales por archivo; devuelve un mensaje de rechazo al superar el límite.
+fn review_limit_reached(reviews: &mut HashMap<String, usize>, tool: &str, args: &Value) -> Option<String> {
+    if tool != REVIEW_TOOL {
+        return None;
+    }
+    let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("").trim().trim_start_matches("./").to_string();
+    let count = reviews.entry(path.clone()).or_insert(0);
+    if *count >= MAX_REVIEWS_PER_FILE {
+        return Some(format!(
+            "Error: ya revisaste '{}' {} veces, que es el máximo. No hay más revisiones: termina la tarea con tu mejor versión.",
+            path, MAX_REVIEWS_PER_FILE
+        ));
+    }
+    *count += 1;
+    None
 }
 
 /// Algunos modelos (p. ej. qwen2.5-coder) escriben la llamada a la herramienta como JSON
@@ -292,6 +314,17 @@ mod tests {
         assert_eq!((agent.id.as_str(), task), ("textos", "Escribe un eslogan"));
         let (agent, task) = split_agent_task(&agents, "Crea main.py");
         assert_eq!((agent.id.as_str(), task), ("codigo", "Crea main.py"));
+    }
+
+    #[test]
+    fn limits_visual_reviews_per_file() {
+        let mut reviews = HashMap::new();
+        let logo = json!({ "path": "diseno/logo.svg" });
+        assert!(review_limit_reached(&mut reviews, REVIEW_TOOL, &logo).is_none());
+        assert!(review_limit_reached(&mut reviews, REVIEW_TOOL, &json!({ "path": "./diseno/logo.svg" })).is_none());
+        assert!(review_limit_reached(&mut reviews, REVIEW_TOOL, &logo).is_some());
+        assert!(review_limit_reached(&mut reviews, REVIEW_TOOL, &json!({ "path": "index.html" })).is_none());
+        assert!(review_limit_reached(&mut reviews, "read_file", &logo).is_none());
     }
 
     #[test]
