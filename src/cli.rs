@@ -14,6 +14,7 @@ use crate::tools::{self, Workspace, ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, R
 use crate::skills;
 use crate::skill_review;
 use crate::council;
+use crate::export;
 use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
 use crate::chat_log;
@@ -536,6 +537,45 @@ impl ModelCLI {
         Ok(())
     }
 
+    /// "/export <archivo.md> [formato]" o "/export last [formato]": convierte a Word (por defecto),
+    /// PDF, ODT o HTML. "last" exporta la última respuesta del modelo.
+    pub async fn export(&self, argument: &str) -> Result<()> {
+        let argument = argument.trim();
+        if argument.is_empty() {
+            anyhow::bail!("Uso: /export <archivo.md> [docx|pdf|odt|html]  o  /export last [docx|pdf|odt|html]");
+        }
+        // El formato es la última palabra si es un formato conocido (la ruta puede tener espacios)
+        let (target, format) = match argument.rsplit_once(char::is_whitespace) {
+            Some((rest, last)) if export::Format::parse(last).is_some() && !rest.trim().is_empty() =>
+                (rest.trim(), export::Format::parse(last).unwrap()),
+            _ => (argument, export::Format::Docx),
+        };
+        let input = if target == "last" {
+            let answer = self.messages.iter().rev().find(|m| m.role == "assistant")
+                .context("Todavía no hay ninguna respuesta del modelo que exportar")?;
+            let dir = Path::new(WORKSPACE_DIR).join("exports");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join(format!("respuesta-{}.md", Local::now().format("%Y%m%d-%H%M%S")));
+            std::fs::write(&file, &answer.content)?;
+            file
+        } else {
+            let path = expand_home(target);
+            if path.is_file() {
+                path
+            } else {
+                // Rutas relativas a workspace/ (p. ej. council/informe.md)
+                let in_workspace = Path::new(WORKSPACE_DIR).join(target);
+                anyhow::ensure!(in_workspace.is_file(), "No existe '{}'", target);
+                in_workspace
+            }
+        };
+        println!("{}", format!("📄 Exportando {} a {}...", input.display(), format.extension()).bright_yellow());
+        let output = export::convert(&input, format).await?;
+        println!("{}", format!("✅ Documento generado: {}", output.display()).bright_green());
+        self.append_to_log("Exportación", &format!("{} → {}", input.display(), output.display()))?;
+        Ok(())
+    }
+
     /// "/refresh <url>": vuelve a descargar una página y actualiza su copia en la biblioteca.
     pub async fn refresh_page(&self, url: &str) -> Result<()> {
         let page = read_page(&self.web_scraper, url, true).await?;
@@ -650,6 +690,7 @@ impl ModelCLI {
             &now.format("%Y-%m-%d %H:%M").to_string());
         std::fs::write(&file, document)?;
         println!("\n{}", format!("📄 Informe guardado en {} ({} min)", file.display(), started.elapsed().as_secs() / 60).bright_green());
+        println!("{}", format!("   Para compartirlo en Word o PDF: /export {} docx  (o pdf)", file.display()).bright_black());
 
         // El informe queda en la conversación para poder hacer preguntas sobre él
         self.messages.push(Message { role: "user".into(), content: format!("Consejo sobre esta idea: {}", idea) });
@@ -1361,6 +1402,8 @@ impl ModelCLI {
         println!("{}  - Listar conversaciones", "/history".bright_cyan());
         println!("{}  - Mostrar historial actual", "/show".bright_cyan());
         println!("{}  - Resumir ya los mensajes antiguos de la conversación", "/compact".bright_cyan());
+        println!("{}  - Exportar un Markdown a Word, PDF, ODT o HTML", "/export <archivo.md> [docx|pdf|odt|html]".bright_cyan());
+        println!("{}  - Exportar la última respuesta del modelo", "/export last [docx|pdf|odt|html]".bright_cyan());
         println!("{}  - Mostrar esta ayuda", "/help".bright_cyan());
         println!();
         println!("{}", "=== Entrada Multilínea ===".bright_green());

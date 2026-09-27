@@ -36,6 +36,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 | `python3` | Prueba de código de `/set_agents` | No |
 | `tesseract` y `pdftoppm` (poppler-utils) | Leer PDF escaneados e imágenes con OCR en `/load` | No |
 | `ffmpeg` | `/image` con formatos distintos de PNG y JPEG | No |
+| `pandoc` (y `libreoffice` para PDF) | Exportar a Word, PDF, ODT o HTML con `/export` | No |
 
 Los agentes necesitan modelos que admitan **herramientas** (tool calling) y la revisión visual un modelo con **visión**. `/set_agents` comprueba ambas cosas por ti.
 
@@ -72,6 +73,8 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/clear` | Borra el historial de la conversación actual |
 | `/show` | Muestra los mensajes de la conversación actual |
 | `/compact` | Resume ya los mensajes antiguos para aligerar la conversación |
+| `/export <archivo.md> [formato]` | Convierte un Markdown a Word (por defecto), PDF, ODT o HTML |
+| `/export last [formato]` | Exporta la última respuesta del modelo |
 | `/stats` | Modelo actual, número de mensajes y fragmentos de documentos cargados |
 | `/log` | Muestra dónde se guarda el log de la sesión |
 | `/save [nombre]` | Guarda la conversación (si no das nombre, lo pregunta; Enter lo genera automáticamente) |
@@ -121,6 +124,7 @@ Si escribes un comando que no existe (por ejemplo, con una errata), el programa 
   - El contenido largo no se queda en el historial: tras responder, la página de `/web` o los fragmentos de la biblioteca añadidos al mensaje se sustituyen por una nota breve (la página sigue en la biblioteca y en el log).
   - Cuando el historial supera unos 24.000 caracteres, los mensajes antiguos se resumen en un párrafo con los datos importantes (nombres, cifras, fechas, decisiones) y se conservan completos los 6 más recientes. `/compact` lo hace en el momento. `/stats` muestra cuánto historial lee el modelo.
   - `/save` y el log guardan siempre la conversación completa, no el resumen.
+- **Exportar a Word o PDF:** `/export <archivo.md> [docx|pdf|odt|html]` convierte un Markdown (por ejemplo, un informe del consejo o un texto de un agente) y guarda el resultado junto al original; sin formato, genera Word. `/export last [formato]` exporta la última respuesta del modelo (se guarda en `workspace/exports/`). Las rutas relativas se buscan también dentro de `workspace/`, así que basta con `/export council/informe.md pdf`. El PDF se genera con LibreOffice a partir del Word (si no está, con LaTeX).
 - **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios. La carpeta se crea la primera vez que se guarda algo.
 
 ## Biblioteca: tus documentos y la documentación web (RAG)
@@ -324,7 +328,7 @@ Si responde con resultados (`"web":{"results":[...`), está lista. Si responde `
 4. **Síntesis:** un moderador redacta el informe: resumen ejecutivo, DAFO con el rol que aportó cada punto, consensos, **desacuerdos** (no se ocultan), una versión mejorada de la idea, supuestos a validar, preguntas abiertas y próximos pasos.
 5. **A /project:** si la idea es algo que los agentes pueden construir, el programa ofrece pasar la versión mejorada a `/project`.
 
-El informe completo, con todas las intervenciones, se guarda en `workspace/council/<idea>-<fecha>.md`, y también queda en la conversación: puedes seguir preguntando sobre él.
+El informe completo, con todas las intervenciones, se guarda en `workspace/council/<idea>-<fecha>.md`, y también queda en la conversación: puedes seguir preguntando sobre él. Para compartirlo, expórtalo con `/export council/<archivo>.md pdf` (o `docx`).
 
 **Consejos incluidos** (en `councils.toml`):
 
@@ -641,6 +645,7 @@ src/
 ├── ollama.rs        # Cliente de la API de Ollama (chat, herramientas, métricas)
 ├── rag.rs           # Extracción de texto de documentos y búsqueda TF-IDF
 ├── ocr.rs           # OCR con tesseract para PDF escaneados e imágenes
+├── export.rs        # /export: Markdown a Word, PDF, ODT o HTML
 ├── library.rs       # Biblioteca: documentos y páginas guardadas entre sesiones
 ├── web_scraper.rs   # Lectura de páginas web, Wikipedia y búsqueda en DuckDuckGo
 ├── browser.rs       # Firefox sin ventana (WebDriver BiDi) para páginas con JavaScript
