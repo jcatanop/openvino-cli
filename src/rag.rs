@@ -32,12 +32,9 @@ pub struct RAGSystem {
 }
 
 impl RAGSystem {
+    /// La carpeta de documentos no se crea aquí, sino al ejecutar /load si no existe.
     pub fn new(data_dir: &str) -> Self {
         let data_dir = PathBuf::from(data_dir);
-        if !data_dir.exists() {
-            fs::create_dir_all(&data_dir).expect("No se pudo crear el directorio de datos");
-        }
-
         Self {
             chunks: Vec::new(),
             term_frequencies: Vec::new(),
@@ -48,6 +45,12 @@ impl RAGSystem {
     }
 
     pub fn load_documents(&mut self) -> Result<()> {
+        if !self.data_dir.exists() {
+            fs::create_dir_all(&self.data_dir)?;
+            println!("{}", format!("📁 Se creó la carpeta {}.", self.data_dir.display()).bright_yellow());
+            println!("{}", "   Copia ahí tus documentos (.pdf, .md, .txt) y vuelve a ejecutar /load.".bright_cyan());
+            return Ok(());
+        }
         println!("{}", "📂 Escaneando documentos...".bright_yellow());
         
         for entry in WalkDir::new(&self.data_dir)
@@ -353,6 +356,18 @@ mod tests {
         }
         rag.calculate_document_frequencies();
         rag
+    }
+
+    #[test]
+    fn creates_documents_folder_only_on_load() {
+        let dir = std::env::temp_dir().join(format!("doc_input_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut rag = RAGSystem::new(dir.to_str().unwrap());
+        assert!(!dir.exists(), "no debe crearse al iniciar");
+        rag.load_documents().unwrap();
+        assert!(dir.is_dir(), "/load debe crearla");
+        assert!(rag.chunks.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

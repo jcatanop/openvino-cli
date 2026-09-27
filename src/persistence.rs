@@ -20,13 +20,13 @@ pub struct ConversationManager {
 }
 
 impl ConversationManager {
+    /// La carpeta no se crea aquí, sino la primera vez que se guarda una conversación.
     pub fn new() -> Self {
-        let save_dir = PathBuf::from("./conversaciones");
-        if !save_dir.exists() {
-            fs::create_dir_all(&save_dir).expect("No se pudo crear el directorio de conversaciones");
-        }
-        
-        Self { save_dir }
+        Self::with_dir("./conversaciones")
+    }
+
+    pub fn with_dir(save_dir: impl Into<PathBuf>) -> Self {
+        Self { save_dir: save_dir.into() }
     }
 
     pub fn save_conversation(
@@ -53,6 +53,7 @@ impl ConversationManager {
         };
 
         let json = serde_json::to_string_pretty(&saved)?;
+        fs::create_dir_all(&self.save_dir)?;
         fs::write(&save_path, json)?;
         
         println!("{} {}", "💾 Conversación guardada en:".bright_green(), save_path.display().to_string().bright_cyan());
@@ -109,5 +110,27 @@ impl ConversationManager {
         }
         
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_folder_only_when_saving() {
+        let dir = std::env::temp_dir().join(format!("conversaciones_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let manager = ConversationManager::with_dir(&dir);
+        assert!(!dir.exists(), "no debe crearse al iniciar");
+        manager.list_conversations().unwrap();
+        assert!(manager.load_conversation("x").is_err());
+        assert!(!dir.exists(), "listar o cargar no debe crearla");
+
+        let messages = vec![Message { role: "user".into(), content: "hola".into() }];
+        manager.save_conversation("modelo", &messages, Some("prueba")).unwrap();
+        assert!(dir.join("prueba.json").exists());
+        assert_eq!(manager.load_conversation("prueba").unwrap().messages.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
