@@ -13,6 +13,7 @@ use crate::agent::{parse_text_tool_calls, Agent, AgentsConfig, load_config, pars
 use crate::tools::{self, Workspace, ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, READ_WEBPAGE_TOOL, REVIEW_TOOL, RUN_SKILL_SCRIPT_TOOL, SEARCH_LIBRARY_TOOL, WEB_SEARCH_TOOL};
 use crate::skills;
 use crate::skill_review;
+use crate::council;
 use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
 use crate::chat_log;
@@ -223,7 +224,7 @@ impl ModelCLI {
             let label = format!("{}:", self.model).bright_blue().to_string();
             let mut header_shown = false;
             let options = serde_json::json!({ "temperature": 0 });
-            let reply = self.client.chat_stream(&self.model, &messages, &[], Some(&options), |text| {
+            let reply = self.client.chat_stream(&self.model, &messages, &[], None, Some(&options), |text| {
                 if !header_shown {
                     print!("{} ", label);
                     header_shown = true;
@@ -268,7 +269,7 @@ impl ModelCLI {
 
             let label = format!("{}:", self.model).bright_blue().to_string();
             let mut header_shown = false;
-            let result = self.client.chat_stream(&self.model, &messages, &offered, None, |text| {
+            let result = self.client.chat_stream(&self.model, &messages, &offered, None, None, |text| {
                 if !header_shown {
                     print!("{} ", label);
                     header_shown = true;
@@ -362,6 +363,128 @@ impl ModelCLI {
         println!("{}", format!("✅ Página actualizada en la biblioteca ({} caracteres).", page.text.chars().count()).bright_green());
         self.append_to_log("Página web actualizada (/refresh)", &format!("URL: {}\n\n{}",
             page.url, page.text.chars().take(MAX_LOGGED_PAGE_CHARS).collect::<String>()))
+    }
+
+    /// "/council [consejo] <idea>": apertura independiente, pausa para el usuario, debate y
+    /// síntesis del moderador; el informe se guarda en workspace/council/ y puede pasar a /project.
+    pub async fn run_council(&mut self, input: &str) -> Result<()> {
+        let councils = council::load_councils(Path::new(council::COUNCILS_FILE))?;
+        if input.trim().is_empty() {
+            show_councils(&councils);
+            return Ok(());
+        }
+        let (council, idea) = council::split_council_idea(&councils, input);
+        if idea.is_empty() {
+            anyhow::bail!("Falta la idea. Uso: /council {} <idea>", council.id);
+        }
+
+        // Comprobar todos los modelos antes de empezar
+        let mut members_models: Vec<(String, String)> = Vec::new();
+        for member in &council.members {
+            let model = council.member_model(member, &self.model).to_string();
+            self.ensure_model_installed(&model, &member.name).await?;
+            members_models.push((member.name.clone(), model));
+        }
+        let moderator_model = council.moderator(&self.model).to_string();
+        self.ensure_model_installed(&moderator_model, "moderador del consejo").await?;
+
+        let total = council.members.len() * (1 + council.debate_rounds) + 1;
+        println!("\n{}", format!("🏛️  {} · {} miembros · {} intervenciones", council.name, council.members.len(), total).bright_yellow().bold());
+        for (name, model) in &members_models {
+            println!("{}", format!("   - {} ({})", name, model).bright_black());
+        }
+        println!("{}", "   Cada intervención tarda de segundos a un par de minutos en CPU.".bright_black());
+        self.append_to_log(&format!("Usuario (/council {})", council.id), idea)?;
+        let started = std::time::Instant::now();
+        let mut transcript: Vec<council::Intervention> = Vec::new();
+
+        // 1. Apertura: cada miembro analiza la idea sin ver a los demás
+        println!("\n{}", "━━━ APERTURA ━━━".bright_yellow());
+        let mut latest: Vec<council::Intervention> = Vec::new();
+        for (member, (_, model)) in council.members.iter().zip(&members_models) {
+            let header = format!("🗣️  {} · apertura ({})", member.name, model);
+            let messages = council::opening_messages(council, member, idea);
+            match council::speak(&self.client, model, council.think, &messages, council::member_temperature(member), &header).await {
+                Ok(text) => {
+                    let intervention = council::Intervention { member: member.name.clone(), phase: "Apertura".into(), text };
+                    self.append_to_log(&format!("Consejo · {} · Apertura", member.name), &intervention.text)?;
+                    latest.push(intervention.clone());
+                    transcript.push(intervention);
+                }
+                Err(e) => println!("{}", format!("   ⚠️  {} no pudo intervenir: {:#}", member.name, e).bright_yellow()),
+            }
+        }
+        if latest.is_empty() {
+            anyhow::bail!("Ningún miembro pudo intervenir");
+        }
+
+        // 2. Turno del usuario
+        println!("\n{}", "✋ Tu turno: añade un comentario u orientación para el debate.".bright_green());
+        print!("{}", "   (Enter para continuar sin comentarios, 'fin' para pasar directamente a la síntesis): ".bright_green());
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        let answer = answer.trim().to_string();
+        let skip_debate = answer.eq_ignore_ascii_case("fin");
+        let user_note = (!answer.is_empty() && !skip_debate).then_some(answer);
+        if let Some(note) = &user_note {
+            self.append_to_log("Usuario (aporte al consejo)", note)?;
+        }
+
+        // 3. Debate
+        if !skip_debate {
+            for round in 1..=council.debate_rounds {
+                println!("\n{}", format!("━━━ DEBATE · RONDA {} ━━━", round).bright_yellow());
+                let mut next: Vec<council::Intervention> = Vec::new();
+                for (member, (_, model)) in council.members.iter().zip(&members_models) {
+                    let header = format!("🗣️  {} · debate ({})", member.name, model);
+                    let messages = council::debate_messages(council, member, idea, user_note.as_deref(), &latest, round);
+                    match council::speak(&self.client, model, council.think, &messages, council::member_temperature(member), &header).await {
+                        Ok(text) => {
+                            let intervention = council::Intervention { member: member.name.clone(), phase: format!("Debate {}", round), text };
+                            self.append_to_log(&format!("Consejo · {} · Debate {}", member.name, round), &intervention.text)?;
+                            next.push(intervention.clone());
+                            transcript.push(intervention);
+                        }
+                        Err(e) => println!("{}", format!("   ⚠️  {} no pudo intervenir: {:#}", member.name, e).bright_yellow()),
+                    }
+                }
+                if !next.is_empty() {
+                    latest = next;
+                }
+            }
+        }
+
+        // 4. Síntesis del moderador
+        println!("\n{}", "━━━ SÍNTESIS ━━━".bright_yellow());
+        let messages = council::synthesis_messages(council, idea, user_note.as_deref(), &transcript);
+        let report = council::speak(&self.client, &moderator_model, council.think, &messages, council::moderator_temperature(),
+            &format!("🧑‍⚖️  Moderador ({})", moderator_model)).await?;
+        self.append_to_log("Consejo · Moderador · Síntesis", &report)?;
+
+        let dir = Path::new(WORKSPACE_DIR).join("council");
+        std::fs::create_dir_all(&dir)?;
+        let now = Local::now();
+        let slug: String = orchestrator::slugify(idea).chars().take(40).collect::<String>().trim_end_matches('-').to_string();
+        let file = dir.join(format!("{}-{}.md", if slug.is_empty() { "idea".to_string() } else { slug }, now.format("%Y%m%d-%H%M")));
+        let document = council::render_document(council, idea, user_note.as_deref(), &report, &transcript, &members_models,
+            &now.format("%Y-%m-%d %H:%M").to_string());
+        std::fs::write(&file, document)?;
+        println!("\n{}", format!("📄 Informe guardado en {} ({} min)", file.display(), started.elapsed().as_secs() / 60).bright_green());
+
+        // El informe queda en la conversación para poder hacer preguntas sobre él
+        self.messages.push(Message { role: "user".into(), content: format!("Consejo sobre esta idea: {}", idea) });
+        self.messages.push(Message { role: "assistant".into(), content: report.clone() });
+
+        // 5. Pasar el resultado a /project
+        if let Some(improved) = council::extract_section(&report, "Versión mejorada") {
+            println!("{}", "Si la idea es algo que los agentes puedan construir (una web, un documento, un prototipo...),".bright_black());
+            if ask_yes_no("¿Pasar la versión mejorada de la idea a /project?") {
+                let brief = format!("{}\n\n(Definido por el {}; informe completo en {})", improved, council.name, file.display());
+                self.run_new_project(&brief).await?;
+            }
+        }
+        Ok(())
     }
 
     /// "/skills": lista los skills instalados, su estado de confianza y los que no son válidos.
@@ -758,11 +881,22 @@ impl ModelCLI {
     /// las tareas entre los agentes, que trabajan en ./workspace/<carpeta del proyecto>.
     /// "/project <carpeta>: <cambios>": igual, pero sobre un proyecto existente.
     pub async fn run_project(&mut self, input: &str) -> Result<()> {
+        self.run_project_inner(input, true).await
+    }
+
+    /// Planifica siempre un proyecto nuevo, sin interpretar "palabra: ..." como una carpeta
+    /// existente (el texto viene del consejo y podría empezar así).
+    pub async fn run_new_project(&mut self, description: &str) -> Result<()> {
+        self.run_project_inner(description, false).await
+    }
+
+    async fn run_project_inner(&mut self, input: &str, allow_continue: bool) -> Result<()> {
         let config = load_config(Path::new(AGENTS_FILE))?;
         let planner_model = config.orchestrator.model.clone().unwrap_or_else(|| self.model.clone());
         self.ensure_model_installed(&planner_model, "orquestador").await?;
 
-        let (description, existing) = match orchestrator::split_folder_prefix(input) {
+        let folder_prefix = if allow_continue { orchestrator::split_folder_prefix(input) } else { None };
+        let (description, existing) = match folder_prefix {
             Some((folder, changes)) => {
                 let root = Workspace::new(WORKSPACE_DIR)?;
                 let dir = root.resolve(folder)?;
@@ -1027,6 +1161,8 @@ impl ModelCLI {
         println!("{}  - El orquestador reparte un proyecto nuevo entre los agentes", "/project <descripción>".bright_cyan());
         println!("{}  - Continuar un proyecto existente de ./workspace", "/project <carpeta>: <cambios>".bright_cyan());
         println!("{}  - Probar los modelos locales y asignarlos a cada rol", "/set_agents".bright_cyan());
+        println!("{}  - Un consejo con varios roles debate una idea", "/council [consejo] <idea>".bright_cyan());
+        println!("{}  - Ver los consejos disponibles", "/council".bright_cyan());
         println!("{}  - Responder solo con los documentos de doc_input", "/RAG_only [on|off]".bright_cyan());
         println!("{}  - Listar los skills instalados", "/skills".bright_cyan());
         println!("{}  - Activar un skill para la conversación (off: desactivar)", "/skill <nombre> | /skill off".bright_cyan());
@@ -1319,6 +1455,20 @@ fn parse_toggle(argument: &str, current: bool) -> Option<bool> {
         "off" | "no" | "0" | "false" => Some(false),
         _ => None,
     }
+}
+
+fn show_councils(councils: &[council::Council]) {
+    println!("\n{}", format!("=== CONSEJOS ({}) ===", council::COUNCILS_FILE).bright_yellow());
+    for (i, c) in councils.iter().enumerate() {
+        let default = if i == 0 { " [por defecto]".bright_black().to_string() } else { String::new() };
+        println!("{}{}  {}", c.id.bright_cyan(), default, c.name);
+        if !c.description.is_empty() {
+            println!("   {}", c.description.bright_black());
+        }
+        let members: Vec<&str> = c.members.iter().map(|m| m.name.as_str()).collect();
+        println!("   Miembros: {}", members.join(", "));
+    }
+    println!("\n{}", "Uso: /council [consejo] <idea>   (edita councils.toml para cambiar roles, modelos o crear consejos)".bright_black());
 }
 
 fn capitalize(text: &str) -> String {

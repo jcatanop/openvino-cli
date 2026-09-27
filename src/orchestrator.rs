@@ -141,7 +141,7 @@ fn parse_plan(text: &str, agents: &[Agent]) -> Result<Plan> {
 }
 
 /// Convierte un texto en un nombre de carpeta seguro: minúsculas, sin acentos, con guiones.
-fn slugify(text: &str) -> String {
+pub(crate) fn slugify(text: &str) -> String {
     let mut slug = String::new();
     for c in text.to_lowercase().chars() {
         let c = match c {

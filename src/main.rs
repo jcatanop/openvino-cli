@@ -13,6 +13,7 @@ mod chat_log;
 mod library;
 mod skills;
 mod skill_review;
+mod council;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -258,6 +259,12 @@ async fn main() -> Result<()> {
             }
             cmd if cmd.to_lowercase() == "/rag_only" || cmd.to_lowercase().starts_with("/rag_only ") => {
                 cli.set_rag_only(&cmd["/rag_only".len()..]);
+                continue;
+            }
+            cmd if cmd == "/council" || cmd.starts_with("/council ") => {
+                if let Err(e) = cli.run_council(cmd.trim_start_matches("/council").trim()).await {
+                    println!("{}: {:#}", "Error".bright_red(), e);
+                }
                 continue;
             }
             "/skills" => {

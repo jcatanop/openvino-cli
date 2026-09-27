@@ -186,10 +186,14 @@ impl OllamaClient {
         model: &str,
         messages: &[AgentMessage],
         tools: &[serde_json::Value],
+        think: Option<bool>,
         options: Option<&serde_json::Value>,
         mut on_text: impl FnMut(&str),
     ) -> anyhow::Result<AgentMessage> {
         let mut body = serde_json::json!({ "model": model, "messages": messages, "stream": true });
+        if let Some(think) = think {
+            body["think"] = serde_json::json!(think);
+        }
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
         }

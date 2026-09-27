@@ -13,6 +13,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 - [Biblioteca: tus documentos y la documentación web (RAG)](#biblioteca-tus-documentos-y-la-documentación-web-rag)
 - [Web y Wikipedia](#web-y-wikipedia)
 - [Búsqueda en internet automática](#búsqueda-en-internet-automática)
+- [Consejo: debatir una idea desde varios roles](#consejo-debatir-una-idea-desde-varios-roles)
 - [Skills](#skills)
 - [Agentes](#agentes)
 - [Orquestador de proyectos](#orquestador-de-proyectos)
@@ -97,6 +98,7 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/project <descripción>` | El orquestador planifica un proyecto nuevo y lo reparte entre los agentes |
 | `/project <carpeta>: <cambios>` | Aplica cambios a un proyecto existente de `./workspace` |
 | `/set_agents` | Prueba los modelos locales y asigna el más adecuado a cada rol |
+| `/council [consejo] <idea>` | Un consejo con varios roles analiza y debate una idea |
 
 Si escribes un comando que no existe (por ejemplo, con una errata), el programa lo avisa en lugar de enviarlo al modelo. Un texto que empieza por una ruta, como `/home/usuario/notas.txt`, sí se envía como mensaje.
 
@@ -249,6 +251,59 @@ curl -s -H "Accept: application/json" -H "X-Subscription-Token: $BRAVE_API_KEY" 
 ```
 
 Si responde con resultados (`"web":{"results":[...`), está lista. Si responde `SUBSCRIPTION_TOKEN_INVALID`, revisa que la copiaste completa. Cuando la clave no es válida o se agota el crédito, el programa lo indica en pantalla.
+
+## Consejo: debatir una idea desde varios roles
+
+`/council` reúne un **consejo** de miembros con roles distintos (finanzas, legal, usuario final, técnico...) que analizan una idea, debaten entre sí y la hacen crecer. Es útil para planes de negocio, análisis, nuevos productos o para enriquecer una idea antes de construirla con `/project`.
+
+```
+/council                                   → lista los consejos disponibles
+/council producto Una página web para presentar la app de recetas Sazón
+/council Abrir una cafetería de especialidad en mi barrio   → usa el consejo por defecto (negocio)
+```
+
+**Cómo funciona:**
+
+1. **Apertura:** cada miembro analiza la idea desde su rol **sin ver a los demás** (fortalezas, debilidades, oportunidades, riesgos y propuestas). Ves cada intervención a medida que se genera.
+2. **Tu turno:** puedes añadir un comentario u orientar el debate (por ejemplo, "enfócalo en jóvenes con poco tiempo"). Enter para seguir sin comentarios, `fin` para pasar directamente a la síntesis.
+3. **Debate:** cada miembro lee a los demás y responde desde su rol: con qué no está de acuerdo y por qué, qué propuestas apoya y cómo las mejoraría, y una idea nueva que combine aportes.
+4. **Síntesis:** un moderador redacta el informe: resumen ejecutivo, DAFO con el rol que aportó cada punto, consensos, **desacuerdos** (no se ocultan), una versión mejorada de la idea, supuestos a validar, preguntas abiertas y próximos pasos.
+5. **A /project:** si la idea es algo que los agentes pueden construir, el programa ofrece pasar la versión mejorada a `/project`.
+
+El informe completo, con todas las intervenciones, se guarda en `workspace/council/<idea>-<fecha>.md`, y también queda en la conversación: puedes seguir preguntando sobre él.
+
+**Consejos incluidos** (en `councils.toml`):
+
+| Consejo | Para qué | Miembros |
+|---|---|---|
+| `negocio` (por defecto) | Planes de negocio, servicios, inversiones | Finanzas, gestión de proyectos, recursos humanos, legal, marketing y ventas, abogado del diablo |
+| `producto` | Webs, aplicaciones y servicios digitales | Usuario final, diseño y UX, técnico, marketing, abogado del diablo |
+
+**Crear tus consejos:** añade un bloque `[[council]]` a `councils.toml` con sus miembros. Lo que da a cada miembro una perspectiva propia es su `focus`: cuanto más concretos sean sus criterios, más distintas y útiles serán sus aportaciones.
+
+```toml
+[[council]]
+id = "inversion"
+name = "Comité de inversión"
+model = "batiai/gemma4-e4b:q4"
+think = false
+debate_rounds = 1
+
+[[council.member]]
+id = "analista"
+name = "Analista financiero"
+focus = "Rentabilidad esperada, riesgos, liquidez, horizonte temporal, comparación con alternativas."
+temperature = 0.6                  # opcional: creatividad (por defecto 0.8)
+model = "llama3.1:8b"              # opcional: otro modelo para este miembro
+```
+
+**Para que el debate sea útil con modelos pequeños:** si todos los miembros usan el mismo modelo, tienden a darse la razón. Por eso la apertura es independiente, cada rol tiene criterios concretos y cada consejo incluye un **abogado del diablo** cuyo trabajo es discrepar. Para más variedad, puedes asignar modelos distintos a algunos miembros.
+
+**Límites:**
+
+- **Tiempo:** en CPU, con el modelo ligero, el consejo `producto` (5 miembros, una ronda de debate) tardó unos 21 minutos: alrededor de 1 minuto por intervención de apertura, 2 por intervención de debate y 6 para la síntesis. Con `debate_rounds = 0` o respondiendo `fin` en tu turno se reduce a la mitad.
+- **Cifras:** los modelos pueden inventar datos. Se les pide marcar como SUPUESTO cualquier cifra que no venga de ti, y el informe los reúne en "Supuestos a validar"; compruébalos antes de tomar decisiones.
+- **Legal y finanzas:** el consejo ayuda a detectar temas a revisar, pero no sustituye el asesoramiento de un profesional.
 
 ## Skills
 
@@ -541,9 +596,11 @@ src/
 ├── vision.rs        # review_visual: renderizado y revisión con un modelo de visión
 ├── orchestrator.rs  # Planificación y ejecución de /project
 ├── benchmark.rs     # Pruebas y recomendaciones de /set_agents
+├── council.rs       # Consejo (/council): roles, debate y síntesis
 ├── skills.rs        # Skills: carga, validación, herramientas y registro de confianza
 └── skill_review.rs  # Revisión de seguridad de skills descargados
 agents.toml          # Configuración de agentes
+councils.toml        # Consejos y sus miembros
 doc_input/           # Tus documentos para la biblioteca (se crea con /load)
 library/             # Biblioteca: texto de documentos y páginas web (se crea al guardar)
 skills/              # Skills instalados y creados (se crea al instalar o crear uno)
