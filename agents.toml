@@ -31,6 +31,15 @@
 [chat]
 web_tools = true
 
+# Búsqueda por significado en la biblioteca (embeddings), combinada con la búsqueda por
+# palabras. Si se omite esta sección, usa nomic-embed-text con similitud mínima 0.55.
+# embedding_model = "" la desactiva. bge-m3 (ollama pull bge-m3) funciona mejor cuando las
+# preguntas y los documentos están en idiomas distintos; al cambiar de modelo, los vectores
+# se recalculan solos la próxima vez.
+# [library]
+# embedding_model = "nomic-embed-text"
+# min_similarity = 0.55
+
 # Modelo que planifica /project y reparte las tareas entre los agentes
 [orchestrator]
 model = "batiai/gemma4-e4b:q4"

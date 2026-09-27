@@ -122,7 +122,7 @@ impl ModelCLI {
         } else {
             println!("{}", "🔍 Buscando en tu biblioteca...".bright_yellow());
             
-            let context = library::global().index().get_relevant_context(&user_input, 5);
+            let context = library::context_for(&self.client, &user_input, 5).await;
             
             if context.is_empty() {
                 println!("{}", "⚠️ No encontré información relevante en tus documentos".bright_yellow());
@@ -196,7 +196,7 @@ impl ModelCLI {
     /// Respuesta en modo /RAG_only: se buscan fragmentos solo en los documentos de doc_input y el
     /// modelo responde únicamente con ellos. Si no se encuentra nada, no se consulta al modelo.
     async fn answer_from_documents_only(&mut self, question: String) -> Result<()> {
-        let fragments = library::global().search_documents(&question, RAG_ONLY_FRAGMENTS);
+        let fragments = library::hybrid_search(&self.client, &question, RAG_ONLY_FRAGMENTS, true).await;
         let answer = if fragments.is_empty() {
             // Sin fragmentos no hay nada en qué basarse: responder sin el modelo evita que adivine
             println!("{} {}", format!("{}:", self.model).bright_blue(), RAG_ONLY_NOT_FOUND);
@@ -205,10 +205,10 @@ impl ModelCLI {
         } else {
             let mut sources: Vec<String> = Vec::new();
             let mut context = String::new();
-            for (i, (chunk, _)) in fragments.iter().enumerate() {
-                context.push_str(&format!("[Fragmento {} · {}]\n{}\n\n", i + 1, chunk.source, chunk.text.trim()));
-                if !sources.contains(&chunk.source) {
-                    sources.push(chunk.source.clone());
+            for (i, hit) in fragments.iter().enumerate() {
+                context.push_str(&format!("[Fragmento {} · {}]\n{}\n\n", i + 1, hit.chunk.source, hit.chunk.text.trim()));
+                if !sources.contains(&hit.chunk.source) {
+                    sources.push(hit.chunk.source.clone());
                 }
             }
             println!("{}", format!("📄 Fragmentos de: {}", sources.join(", ")).bright_black());
@@ -286,9 +286,10 @@ impl ModelCLI {
                     self.models_without_tools.insert(self.model.clone());
                     tools.clear();
                     // Sin herramientas, añadir el contexto de la biblioteca al mensaje, como hace /load
-                    if let Some(last) = request.iter_mut().rev().find(|m| m.role == "user") {
-                        let context = library::global().index().get_relevant_context(&last.content, 5);
-                        if !context.is_empty() {
+                    let question = request.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone());
+                    if let Some(question) = question {
+                        let context = library::context_for(&self.client, &question, 5).await;
+                        if let (false, Some(last)) = (context.is_empty(), request.iter_mut().rev().find(|m| m.role == "user")) {
                             last.content = format!("{}\n\n{}", context, last.content);
                         }
                     }
@@ -324,7 +325,7 @@ impl ModelCLI {
                     }
                     (text, None)
                 } else if name == SEARCH_LIBRARY_TOOL {
-                    let (text, found) = library::execute_search_tool(&args);
+                    let (text, found) = library::execute_search_tool(&self.client, &args).await;
                     for source in found {
                         if !sources.contains(&source) {
                             sources.push(source);
@@ -1206,16 +1207,15 @@ impl ModelCLI {
         println!();
     }
 
-    pub fn search_documents(&self, query: &str) {
-        let library = library::global();
-        if library.is_empty() {
+    pub async fn search_documents(&self, query: &str) {
+        if library::global().is_empty() {
             println!("{}", "⚠️ La biblioteca está vacía. Añade documentos con /load.".bright_yellow());
             return;
         }
 
         println!("{}", format!("🔎 Buscando: '{}'", query).bright_cyan());
         
-        let results = library.index().search(query, 5);
+        let results = library::hybrid_search(&self.client, query, 5, false).await;
         if results.is_empty() {
             println!("{}", "🔍 No se encontraron resultados.".bright_yellow());
             println!("{}", "💡 Sugerencias:".bright_cyan());
@@ -1226,13 +1226,16 @@ impl ModelCLI {
         }
 
         println!("\n{}", "=== RESULTADOS DE BÚSQUEDA ===".bright_green());
-        for (i, (chunk, score)) in results.iter().enumerate() {
-            println!("{}. [{}] Puntuación: {:.2}",
-                i + 1,
-                chunk.source.bright_cyan(),
-                score
-            );
-            println!("   {}", chunk.text.chars().take(300).collect::<String>());
+        for (i, hit) in results.iter().enumerate() {
+            // Cómo se encontró: por palabras, por significado (con su similitud) o por ambos
+            let how = match (hit.by_words, hit.similarity) {
+                (true, Some(s)) => format!("palabras + significado ({:.2})", s),
+                (true, None) => "palabras".to_string(),
+                (false, Some(s)) => format!("significado ({:.2})", s),
+                (false, None) => String::new(),
+            };
+            println!("{}. [{}] {}", i + 1, hit.chunk.source.bright_cyan(), how.bright_black());
+            println!("   {}", hit.chunk.text.chars().take(300).collect::<String>());
             println!();
         }
         
@@ -1244,7 +1247,7 @@ impl ModelCLI {
     }
 
     /// "/load": sincroniza los documentos de ./doc_input con la biblioteca.
-    pub fn load_documents(&self) -> Result<()> {
+    pub async fn load_documents(&self) -> Result<()> {
         println!("{}", format!("📂 Revisando {}...", library::DOCS_DIR).bright_yellow());
         let report = library::global().sync_documents(Path::new(library::DOCS_DIR))?;
         if report.created_dir {
@@ -1255,6 +1258,7 @@ impl ModelCLI {
         for (source, error) in &report.errors {
             println!("{} {}: {}", "❌ Error procesando".bright_red(), source, error);
         }
+        library::ensure_embeddings(&self.client, true).await;
         let library = library::global();
         println!("{}", format!(
             "✅ Documentos: {} nuevos, {} actualizados, {} quitados, {} sin cambios. La biblioteca tiene {} entradas ({} fragmentos).",

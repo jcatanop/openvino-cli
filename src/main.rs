@@ -39,6 +39,10 @@ async fn main() -> Result<()> {
 
     let selected_model = select_model(&client).await?;
     let mut cli = ModelCLI::new(selected_model.clone());
+    // Bibliotecas creadas antes de la búsqueda por significado: calcular los vectores que falten
+    if !library::global().is_empty() {
+        library::ensure_embeddings(&client, true).await;
+    }
     
     println!("\n{}", format!("🚀 Usando modelo: {}", selected_model).bright_cyan());
     println!("{}", "Bienvenido! Escribe /help para ver los comandos disponibles.".bright_cyan());
@@ -123,7 +127,7 @@ async fn main() -> Result<()> {
                 continue;
             }
             "/load" => {
-                if let Err(e) = cli.load_documents() {
+                if let Err(e) = cli.load_documents().await {
                     println!("{}: {}", "Error".bright_red(), e);
                 }
                 continue;
@@ -202,7 +206,7 @@ async fn main() -> Result<()> {
             cmd if cmd == "/search" || cmd.starts_with("/search ") => {
                 let query = cmd.trim_start_matches("/search").trim();
                 if !query.is_empty() {
-                    cli.search_documents(query);
+                    cli.search_documents(query).await;
                 } else {
                     println!("{}", "Uso: /search <término>".bright_yellow());
                 }

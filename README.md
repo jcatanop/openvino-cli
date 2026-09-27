@@ -145,7 +145,22 @@ La **biblioteca** (`library/`) guarda el texto de tus documentos y de todas las 
 | `/search <término>` | Muestra qué fragmentos encuentra una búsqueda (útil para depurar) |
 | `/debug` | Diagnóstico del índice: fuentes, vocabulario y fragmentos |
 
-La búsqueda compara **palabras**, no significados (TF-IDF). Por eso funciona mejor con términos que aparecen en el documento y en su mismo idioma: una pregunta en español sobre un documento en francés encontrará pocos resultados. Para documentación técnica suele funcionar bien, porque los nombres de funciones y términos coinciden.
+**Búsqueda por significado y por palabras.** Cada búsqueda combina dos métodos:
+
+- **Por significado** (embeddings): cada fragmento se convierte en un vector que representa lo que dice, con el modelo `nomic-embed-text`. Así, "¿qué objetivo tienen sobre la satisfacción de sus clientes?" encuentra un documento en francés que habla de *satisfaction client*, aunque no compartan palabras.
+- **Por palabras** (TF-IDF): encuentra mejor los nombres propios, funciones y términos técnicos exactos.
+
+Los resultados se combinan por su posición en cada lista (*Reciprocal Rank Fusion*), así que lo que encuentran ambos métodos sube arriba. Los fragmentos que solo se parecen poco (similitud menor que 0.55) se descartan, para no devolver resultados sin relación. `/search` muestra cómo se encontró cada fragmento: `palabras`, `significado (0.57)` o ambos.
+
+Los vectores se calculan una vez al añadir cada documento o página y se guardan en `library/vectors.json`. Si el modelo de embeddings no está instalado (`ollama pull nomic-embed-text`), la búsqueda sigue funcionando solo por palabras. Para cambiar el modelo o el umbral, usa la sección `[library]` de `agents.toml`:
+
+```toml
+[library]
+embedding_model = "bge-m3"     # mejor con varios idiomas; "" desactiva la búsqueda por significado
+min_similarity = 0.55
+```
+
+`nomic-embed-text` se entrenó sobre todo en inglés: entre preguntas en español y un documento en francés, las relacionadas quedaron entre 0.57 y 0.60 de similitud y las no relacionadas por debajo de 0.56, un margen estrecho. Si trabajas con varios idiomas, `bge-m3` (multilingüe) separa mejor; al cambiar de modelo, los vectores se recalculan solos.
 
 Para empezar de cero, borra la carpeta `library/`.
 
@@ -170,7 +185,7 @@ batiai/gemma4-e4b:q4: No encontré esa información en los documentos proporcion
 - **Cita las fuentes:** cada respuesta indica de qué documento sale la información.
 - `/web` y `/wiki` quedan bloqueados mientras el modo está activo.
 - El modo afecta al chat; `/agent` y `/project` siguen funcionando como siempre. No se recuerda entre sesiones: el programa siempre arranca con el modo desactivado.
-- La búsqueda es por palabras: usa en tus preguntas los términos que aparecen en el documento. Si un documento está en otro idioma, puedes mezclar términos de ese idioma (por ejemplo, "¿qué dice sobre la *satisfaction des clients*?"). `/search <término>` ayuda a ver qué encuentra.
+- La búsqueda combina significado y palabras, así que puedes preguntar con tus propias palabras aunque el documento esté en otro idioma. Si una pregunta no encuentra nada, usar los términos del documento ayuda; `/search <término>` muestra qué encuentra.
 
 ## Web y Wikipedia
 
@@ -615,7 +630,7 @@ Para ejecutar los tests: `cargo test`.
 
 - **Proyectos grandes:** al continuar un proyecto, el orquestador ve solo el inicio de cada archivo (unos 12.000 caracteres en total), así que en proyectos con muchos archivos puede no ver todo el contexto.
 - **Calidad con modelos pequeños:** en CPU conviene usar modelos pequeños, que a veces ignoran instrucciones o producen diseños sencillos. La revisión visual ayuda, pero no lo resuelve del todo.
-- **Biblioteca por palabras:** la búsqueda no entiende sinónimos ni otros idiomas. Los PDF escaneados (solo imagen) no se pueden leer.
+- **Búsqueda por significado aproximada:** con `nomic-embed-text` y documentos en otro idioma, algunas preguntas sin relación pueden superar el umbral (el modelo de `/RAG_only` responde entonces que no encontró la información). Los PDF escaneados (solo imagen) no se pueden leer.
 - **Páginas con JavaScript:** se leen con Firefox si está instalado; sin Firefox, esas páginas devuelven poco o ningún texto. Las páginas que requieren iniciar sesión o resolver un captcha no se pueden leer.
 - **Búsqueda web:** depende de que DuckDuckGo no bloquee las consultas; con muchas búsquedas seguidas puede bloquearlas durante un rato. Configurar Brave Search como alternativa evita quedarse sin búsqueda.
 - **Ejecución secuencial:** los agentes trabajan uno tras otro, no en paralelo.

@@ -10,11 +10,15 @@ use anyhow::{Context, Result};
 use chrono::Local;
 use colored::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use walkdir::WalkDir;
 
+use crate::agent::{load_config, AGENTS_FILE};
+use crate::ollama::OllamaClient;
 use crate::rag::{extract_document_text, DocumentChunk, RAGSystem};
 
 pub const LIBRARY_DIR: &str = "./library";
@@ -31,6 +35,17 @@ pub const DOCS_DIR: &str = "./doc_input";
 const SEARCH_RESULTS: usize = 5;
 /// Entradas que se muestran al modelo en el índice de la biblioteca
 const MAX_OVERVIEW_ENTRIES: usize = 60;
+/// Vectores de significado de cada fragmento, calculados con el modelo de embeddings
+const VECTORS_FILE: &str = "vectors.json";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "nomic-embed-text";
+/// Medido con un PDF en francés y preguntas en español (nomic-embed-text): las relacionadas
+/// superaban 0.56 y las no relacionadas quedaban por debajo, salvo casos límite.
+pub const DEFAULT_MIN_SIMILARITY: f32 = 0.55;
+const EMBED_BATCH: usize = 16;
+/// Candidatos que aporta cada método antes de combinarlos
+const CANDIDATES: usize = 40;
+/// Constante de Reciprocal Rank Fusion: puntuación = suma de 1 / (RRF_K + posición)
+const RRF_K: f32 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,10 +93,27 @@ pub struct SyncReport {
     pub errors: Vec<(String, String)>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct VectorStore {
+    model: String,
+    /// Clave: huella del texto del fragmento
+    vectors: HashMap<String, Vec<f32>>,
+}
+
 pub struct Library {
     dir: PathBuf,
     entries: Vec<Entry>,
     index: RAGSystem,
+    vectors: VectorStore,
+}
+
+/// Un resultado de búsqueda híbrida: por palabras, por significado o por ambos.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub chunk: DocumentChunk,
+    pub score: f32,
+    pub by_words: bool,
+    pub similarity: Option<f32>,
 }
 
 impl Library {
@@ -97,7 +129,10 @@ impl Library {
         } else {
             Vec::new()
         };
-        let mut library = Self { dir, entries, index: RAGSystem::new() };
+        let vectors = fs::read_to_string(dir.join(VECTORS_FILE)).ok()
+            .and_then(|json| serde_json::from_str::<VectorStore>(&json).ok())
+            .unwrap_or_default();
+        let mut library = Self { dir, entries, index: RAGSystem::new(), vectors };
         library.rebuild_index();
         Ok(library)
     }
@@ -241,35 +276,57 @@ impl Library {
         lines.join("\n")
     }
 
-    /// Resultado de la herramienta search_library: los fragmentos más relevantes, con su origen,
-    /// y la lista de orígenes encontrados.
-    pub fn search_with_sources(&self, query: &str) -> (String, Vec<String>) {
-        let results = self.index.search_quiet(query, SEARCH_RESULTS);
-        if results.is_empty() {
-            return (format!("No se encontró nada en la biblioteca para '{}'. Prueba con otros términos \
-                            (la búsqueda es por palabras exactas) o busca en internet.", query), Vec::new());
-        }
-        let mut text = format!("Fragmentos de la biblioteca para '{}':\n", query);
-        let mut sources: Vec<String> = Vec::new();
-        for (i, (chunk, _)) in results.iter().enumerate() {
-            text.push_str(&format!("\n[{}] Origen: {}\n{}\n", i + 1, chunk.source, chunk.text.trim()));
-            if !sources.contains(&chunk.source) {
-                sources.push(chunk.source.clone());
-            }
-        }
-        (text, sources)
+    fn is_document(&self, source: &str) -> bool {
+        self.entries.iter().any(|e| e.kind == EntryKind::Document && e.source == source)
     }
 
-    /// Busca solo en los documentos de doc_input, sin las páginas web guardadas (modo /RAG_only).
-    pub fn search_documents(&self, query: &str, top_k: usize) -> Vec<(DocumentChunk, f64)> {
-        let documents: Vec<&str> = self.entries.iter()
-            .filter(|e| e.kind == EntryKind::Document)
-            .map(|e| e.source.as_str())
-            .collect();
+    /// Candidatos por palabras (TF-IDF), en orden de relevancia.
+    pub fn keyword_candidates(&self, query: &str, n: usize, documents_only: bool) -> Vec<DocumentChunk> {
         self.index.search_quiet(query, usize::MAX).into_iter()
-            .filter(|(chunk, _)| documents.contains(&chunk.source.as_str()))
-            .take(top_k)
+            .map(|(chunk, _)| chunk)
+            .filter(|chunk| !documents_only || self.is_document(&chunk.source))
+            .take(n)
             .collect()
+    }
+
+    /// Candidatos por significado: similitud coseno entre la pregunta y cada fragmento.
+    pub fn semantic_candidates(&self, model: &str, query: &[f32], n: usize, documents_only: bool) -> Vec<(DocumentChunk, f32)> {
+        if self.vectors.model != model {
+            return Vec::new();
+        }
+        let mut scored: Vec<(DocumentChunk, f32)> = self.index.chunks.iter()
+            .filter(|chunk| !documents_only || self.is_document(&chunk.source))
+            .filter_map(|chunk| self.vectors.vectors.get(&chunk_key(&chunk.text)).map(|v| (chunk.clone(), cosine(query, v))))
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.truncate(n);
+        scored
+    }
+
+    /// Fragmentos que aún no tienen vector para `model` (clave y texto, sin repetir).
+    pub fn missing_embeddings(&self, model: &str) -> Vec<(String, String)> {
+        let same_model = self.vectors.model == model;
+        let mut seen = HashSet::new();
+        self.index.chunks.iter()
+            .map(|chunk| (chunk_key(&chunk.text), chunk.text.clone()))
+            .filter(|(key, _)| !(same_model && self.vectors.vectors.contains_key(key)))
+            .filter(|(key, _)| seen.insert(key.clone()))
+            .collect()
+    }
+
+    /// Guarda vectores nuevos y descarta los de fragmentos que ya no existen.
+    pub fn store_embeddings(&mut self, model: &str, items: Vec<(String, Vec<f32>)>) -> Result<()> {
+        if self.vectors.model != model {
+            self.vectors = VectorStore { model: model.to_string(), vectors: HashMap::new() };
+        }
+        self.vectors.vectors.extend(items);
+        let current: HashSet<String> = self.index.chunks.iter().map(|c| chunk_key(&c.text)).collect();
+        self.vectors.vectors.retain(|key, _| current.contains(key));
+        fs::create_dir_all(&self.dir)?;
+        let tmp = self.dir.join(format!("{}.tmp", VECTORS_FILE));
+        fs::write(&tmp, serde_json::to_string(&self.vectors)?)?;
+        fs::rename(tmp, self.dir.join(VECTORS_FILE))?;
+        Ok(())
     }
 
     pub fn document_count(&self) -> usize {
@@ -282,16 +339,165 @@ impl Library {
     }
 }
 
+/// Combina los resultados por palabras y por significado con Reciprocal Rank Fusion: cada
+/// fragmento suma 1 / (RRF_K + posición) en cada lista donde aparece. No hace falta comparar
+/// puntuaciones de naturaleza distinta, solo posiciones. Los candidatos por significado por
+/// debajo de `min_similarity` se descartan (evita devolver fragmentos sin relación).
+pub fn fuse(keyword: Vec<DocumentChunk>, semantic: Vec<(DocumentChunk, f32)>, min_similarity: f32, k: usize) -> Vec<Hit> {
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut position: HashMap<(String, String), usize> = HashMap::new();
+    let mut add = |chunk: DocumentChunk, rank: usize, similarity: Option<f32>| {
+        let key = (chunk.source.clone(), chunk_key(&chunk.text));
+        let score = 1.0 / (RRF_K + rank as f32 + 1.0);
+        match position.get(&key) {
+            Some(&i) => {
+                hits[i].score += score;
+                if similarity.is_some() {
+                    hits[i].similarity = similarity;
+                } else {
+                    hits[i].by_words = true;
+                }
+            }
+            None => {
+                position.insert(key, hits.len());
+                hits.push(Hit { chunk, score, by_words: similarity.is_none(), similarity });
+            }
+        }
+    };
+    for (rank, chunk) in keyword.into_iter().enumerate() {
+        add(chunk, rank, None);
+    }
+    for (rank, (chunk, similarity)) in semantic.into_iter().filter(|(_, s)| *s >= min_similarity).enumerate() {
+        add(chunk, rank, Some(similarity));
+    }
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(k);
+    hits
+}
+
+/// Texto para el modelo con los fragmentos encontrados, y la lista de orígenes.
+pub fn format_hits(query: &str, hits: &[Hit]) -> (String, Vec<String>) {
+    if hits.is_empty() {
+        return (format!("No se encontró nada en la biblioteca para '{}'. Prueba con otros términos o busca en internet.", query), Vec::new());
+    }
+    let mut text = format!("Fragmentos de la biblioteca para '{}':\n", query);
+    let mut sources: Vec<String> = Vec::new();
+    for (i, hit) in hits.iter().enumerate() {
+        text.push_str(&format!("\n[{}] Origen: {}\n{}\n", i + 1, hit.chunk.source, hit.chunk.text.trim()));
+        if !sources.contains(&hit.chunk.source) {
+            sources.push(hit.chunk.source.clone());
+        }
+    }
+    (text, sources)
+}
+
+pub struct EmbeddingSettings {
+    pub model: Option<String>,
+    pub min_similarity: f32,
+}
+
+/// Configuración de [library] en agents.toml (se lee en cada uso).
+pub fn embedding_settings() -> EmbeddingSettings {
+    let config = load_config(Path::new(AGENTS_FILE)).ok();
+    let library = config.as_ref().map(|c| &c.library);
+    let model = match library.and_then(|l| l.embedding_model.clone()) {
+        Some(m) if m.trim().is_empty() => None,
+        Some(m) => Some(m),
+        None => Some(DEFAULT_EMBEDDING_MODEL.to_string()),
+    };
+    EmbeddingSettings { model, min_similarity: library.and_then(|l| l.min_similarity).unwrap_or(DEFAULT_MIN_SIMILARITY) }
+}
+
+/// nomic-embed-text distingue documentos y preguntas con un prefijo; otros modelos no lo usan.
+fn prefixes(model: &str) -> (&'static str, &'static str) {
+    if model.contains("nomic") { ("search_document: ", "search_query: ") } else { ("", "") }
+}
+
+/// Avisa una sola vez por sesión si el modelo de embeddings no está disponible.
+fn warn_embeddings_unavailable(model: &str, error: &anyhow::Error) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        println!("{}", format!("⚠️  Búsqueda por significado no disponible ({}: {:#}); se busca solo por palabras. \
+            Instálalo con: ollama pull {}", model, error, model).bright_yellow());
+    }
+}
+
+/// Calcula los vectores de los fragmentos que aún no los tienen. Devuelve cuántos calculó.
+pub async fn ensure_embeddings(client: &OllamaClient, verbose: bool) -> usize {
+    let Some(model) = embedding_settings().model else { return 0 };
+    let missing = global().missing_embeddings(&model);
+    if missing.is_empty() {
+        return 0;
+    }
+    if verbose {
+        println!("{}", format!("🧠 Calculando el significado de {} fragmentos con {}...", missing.len(), model).bright_black());
+    }
+    let (document_prefix, _) = prefixes(&model);
+    let mut done = 0;
+    for batch in missing.chunks(EMBED_BATCH) {
+        let inputs: Vec<String> = batch.iter().map(|(_, text)| format!("{}{}", document_prefix, text)).collect();
+        match client.embed(&model, &inputs).await {
+            Ok(vectors) => {
+                let items = batch.iter().map(|(key, _)| key.clone()).zip(vectors).collect();
+                if let Err(e) = global().store_embeddings(&model, items) {
+                    println!("{}", format!("⚠️  No se pudieron guardar los vectores: {:#}", e).bright_yellow());
+                    return done;
+                }
+                done += batch.len();
+            }
+            Err(e) => {
+                warn_embeddings_unavailable(&model, &e);
+                return done;
+            }
+        }
+    }
+    done
+}
+
+/// Búsqueda híbrida: por palabras y por significado, combinadas. Si el modelo de embeddings no
+/// está disponible, busca solo por palabras.
+pub async fn hybrid_search(client: &OllamaClient, query: &str, k: usize, documents_only: bool) -> Vec<Hit> {
+    let settings = embedding_settings();
+    let keyword = global().keyword_candidates(query, CANDIDATES, documents_only);
+    let mut semantic = Vec::new();
+    if let Some(model) = &settings.model {
+        ensure_embeddings(client, true).await;
+        let (_, query_prefix) = prefixes(model);
+        match client.embed(model, &[format!("{}{}", query_prefix, query)]).await {
+            Ok(vectors) => semantic = global().semantic_candidates(model, &vectors[0], CANDIDATES, documents_only),
+            Err(e) => warn_embeddings_unavailable(model, &e),
+        }
+    }
+    fuse(keyword, semantic, settings.min_similarity, k)
+}
+
 /// Ejecuta la herramienta search_library y muestra en pantalla qué se buscó.
-pub fn execute_search_tool(args: &serde_json::Value) -> (String, Vec<String>) {
+pub async fn execute_search_tool(client: &OllamaClient, args: &serde_json::Value) -> (String, Vec<String>) {
     let Some(query) = args.get("query").and_then(|q| q.as_str()).map(str::trim).filter(|q| !q.is_empty()) else {
         return ("Error: falta el argumento 'query'".to_string(), Vec::new());
     };
     println!("{}", format!("📚 Buscando en la biblioteca: {}", query).bright_cyan());
-    let (text, sources) = global().search_with_sources(query);
+    let hits = hybrid_search(client, query, SEARCH_RESULTS, false).await;
+    let (text, sources) = format_hits(query, &hits);
     let found = if sources.is_empty() { "sin resultados".to_string() } else { sources.join(", ") };
     println!("{}", format!("   ↳ {}", found).bright_black());
     (text, sources)
+}
+
+/// Contexto de la biblioteca para añadir al mensaje en los modelos sin herramientas.
+pub async fn context_for(client: &OllamaClient, question: &str, k: usize) -> String {
+    let hits = hybrid_search(client, question, k, false).await;
+    if hits.is_empty() {
+        return String::new();
+    }
+    let mut context = String::from("=== INFORMACIÓN RELEVANTE DE TU BIBLIOTECA ===\n\n");
+    for (i, hit) in hits.iter().enumerate() {
+        context.push_str(&format!("[FUENTE {}: {}]\n{}\n\n", i + 1, hit.chunk.source, hit.chunk.text.trim()));
+    }
+    context.push_str("=== FIN DEL CONTEXTO ===\n\n\
+        INSTRUCCIÓN: Responde la pregunta del usuario usando SOLO la información proporcionada en el contexto anterior.\n\
+        Si no encuentras la respuesta en el contexto, indícalo claramente.\n\n");
+    context
 }
 
 /// Biblioteca compartida por el chat, los agentes y los comandos.
@@ -300,7 +506,7 @@ pub fn global() -> MutexGuard<'static, Library> {
     LIBRARY.get_or_init(|| {
         let library = Library::open(LIBRARY_DIR).unwrap_or_else(|e| {
             println!("{}", format!("⚠️ No se pudo abrir la biblioteca ({:#}); se empieza vacía.", e).bright_yellow());
-            Library { dir: PathBuf::from(LIBRARY_DIR), entries: Vec::new(), index: RAGSystem::new() }
+            Library { dir: PathBuf::from(LIBRARY_DIR), entries: Vec::new(), index: RAGSystem::new(), vectors: VectorStore::default() }
         });
         Mutex::new(library)
     }).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -314,6 +520,20 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+fn chunk_key(text: &str) -> String {
+    format!("{:016x}", fnv1a(text.as_bytes()))
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+    for (x, y) in a.iter().zip(b) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na.sqrt() * nb.sqrt()) }
 }
 
 /// Identificador estable a partir del origen, usado como nombre de archivo.
@@ -358,7 +578,7 @@ mod tests {
         let entry = reopened.get("https://docs.rs/tokio").unwrap();
         assert_eq!(entry.kind, EntryKind::Web);
         assert_eq!(reopened.text(entry).unwrap(), "Tokio es un runtime asíncrono para Rust");
-        assert!(reopened.search_with_sources("runtime asíncrono").0.contains("Origen: https://docs.rs/tokio"));
+        assert_eq!(reopened.keyword_candidates("runtime asíncrono", 5, false)[0].source, "https://docs.rs/tokio");
         assert!(reopened.overview().contains("[web] https://docs.rs/tokio"));
 
         let mut reopened = reopened;
@@ -382,7 +602,7 @@ mod tests {
         fs::write(docs.join("imagen.png"), "no es texto").unwrap();
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!(report.added.len(), 1);
-        assert!(library.search_with_sources("zeta").0.contains("zeta::run"));
+        assert!(library.keyword_candidates("zeta", 5, false)[0].text.contains("zeta::run"));
 
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!((report.added.len(), report.updated.len(), report.unchanged), (0, 0, 1), "sin cambios no se reprocesa");
@@ -391,7 +611,7 @@ mod tests {
         fs::write(docs.join("guia.md"), "Guía del framework Zeta versión 2: usa zeta::start").unwrap();
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!(report.updated.len(), 1);
-        assert!(library.search_with_sources("zeta").0.contains("zeta::start"));
+        assert!(library.keyword_candidates("zeta", 5, false)[0].text.contains("zeta::start"));
 
         fs::remove_file(docs.join("guia.md")).unwrap();
         let report = library.sync_documents(&docs).unwrap();
@@ -406,10 +626,60 @@ mod tests {
         let mut library = Library::open(&dir).unwrap();
         library.upsert(EntryKind::Web, "https://ejemplo.com", "web", "La garantía dura dos años según la web", "").unwrap();
         library.upsert(EntryKind::Document, "doc_input/manual.md", "manual", "La garantía del producto dura un año", "x").unwrap();
-        let results = library.search_documents("garantía", 5);
+        let results = library.keyword_candidates("garantía", 5, true);
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0.source, "doc_input/manual.md");
+        assert_eq!(results[0].source, "doc_input/manual.md");
         assert_eq!(library.document_count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn chunk(source: &str, text: &str) -> DocumentChunk {
+        DocumentChunk { text: text.into(), source: source.into(), page: None }
+    }
+
+    #[test]
+    fn fusion_rewards_chunks_found_by_both_methods_and_drops_weak_similarity() {
+        let a = chunk("doc", "A");
+        let b = chunk("doc", "B");
+        let c = chunk("doc", "C");
+        let weak = chunk("doc", "D");
+        let hits = fuse(vec![a.clone(), b.clone()], vec![(b.clone(), 0.70), (c.clone(), 0.60), (weak, 0.40)], 0.55, 10);
+        let order: Vec<&str> = hits.iter().map(|h| h.chunk.text.as_str()).collect();
+        assert_eq!(order, vec!["B", "A", "C"], "B aparece en ambas listas; D no llega a la similitud mínima");
+        assert!(hits[0].by_words && hits[0].similarity == Some(0.70));
+        assert!(!hits[2].by_words && hits[2].similarity == Some(0.60));
+        assert!(fuse(vec![], vec![(c, 0.30)], 0.55, 5).is_empty(), "sin relación suficiente no hay resultados");
+    }
+
+    #[test]
+    fn cosine_similarity() {
+        assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+        assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-6);
+        assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn embeddings_are_stored_per_model_and_pruned() {
+        let dir = temp_dir("vectors");
+        let mut library = Library::open(&dir).unwrap();
+        library.upsert(EntryKind::Document, "doc_input/a.md", "a", "La garantía dura un año", "x").unwrap();
+        let missing = library.missing_embeddings("modelo-a");
+        assert_eq!(missing.len(), 1);
+        library.store_embeddings("modelo-a", vec![(missing[0].0.clone(), vec![1.0, 0.0])]).unwrap();
+        assert!(library.missing_embeddings("modelo-a").is_empty());
+        assert_eq!(library.missing_embeddings("modelo-b").len(), 1, "otro modelo necesita sus propios vectores");
+
+        let reopened = Library::open(&dir).unwrap();
+        assert!(reopened.missing_embeddings("modelo-a").is_empty(), "los vectores se guardan en disco");
+        let found = reopened.semantic_candidates("modelo-a", &[1.0, 0.0], 5, true);
+        assert_eq!(found.len(), 1);
+        assert!(reopened.semantic_candidates("modelo-b", &[1.0, 0.0], 5, true).is_empty());
+
+        let mut reopened = reopened;
+        reopened.upsert(EntryKind::Document, "doc_input/a.md", "a", "Texto nuevo", "y").unwrap();
+        let missing = reopened.missing_embeddings("modelo-a");
+        reopened.store_embeddings("modelo-a", vec![(missing[0].0.clone(), vec![0.0, 1.0])]).unwrap();
+        assert_eq!(reopened.vectors.vectors.len(), 1, "se descartan los vectores de fragmentos que ya no existen");
         let _ = fs::remove_dir_all(&dir);
     }
 

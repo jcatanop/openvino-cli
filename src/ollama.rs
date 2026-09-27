@@ -221,6 +221,29 @@ impl OllamaClient {
         Ok(reply)
     }
 
+    /// Calcula los embeddings (vectores de significado) de varios textos con un modelo de embeddings.
+    pub async fn embed(&self, model: &str, inputs: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        #[derive(Deserialize)]
+        struct EmbedResponse {
+            embeddings: Vec<Vec<f32>>,
+        }
+        let response = self.client
+            .post("http://localhost:11434/api/embed")
+            .json(&serde_json::json!({ "model": model, "input": inputs }))
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("Ollama respondió {}: {}", status, error_reason(text));
+        }
+        let embeddings = serde_json::from_str::<EmbedResponse>(&text)?.embeddings;
+        if embeddings.len() != inputs.len() {
+            anyhow::bail!("Ollama devolvió {} vectores para {} textos", embeddings.len(), inputs.len());
+        }
+        Ok(embeddings)
+    }
+
     /// Ollama rechaza las herramientas con este error si el modelo no las admite.
     pub fn is_tools_unsupported(error: &anyhow::Error) -> bool {
         error.to_string().contains("does not support tools")

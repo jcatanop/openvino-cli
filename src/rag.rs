@@ -145,11 +145,6 @@ impl RAGSystem {
         self.search_with_output(query, top_k, false)
     }
 
-    /// Búsqueda que muestra los términos y las coincidencias (para /search y el diagnóstico).
-    pub fn search(&self, query: &str, top_k: usize) -> Vec<(DocumentChunk, f64)> {
-        self.search_with_output(query, top_k, true)
-    }
-
     fn search_with_output(&self, query: &str, top_k: usize, verbose: bool) -> Vec<(DocumentChunk, f64)> {
         if self.chunks.is_empty() {
             return Vec::new();
@@ -232,32 +227,6 @@ impl RAGSystem {
         }
         
         results
-    }
-
-    pub fn get_relevant_context(&self, question: &str, max_chunks: usize) -> String {
-        let results = self.search(question, max_chunks);
-        if results.is_empty() {
-            return String::new();
-        }
-        
-        let mut context = String::from("=== INFORMACIÓN RELEVANTE DE TUS DOCUMENTOS ===\n\n");
-        
-        for (i, (chunk, _score)) in results.iter().enumerate() {
-            context.push_str(&format!(
-                "[FUENTE {}: {}]\n",
-                i + 1,
-                chunk.source
-            ));
-            context.push_str("─────────────────────────────────────────────\n");
-            context.push_str(&chunk.text);
-            context.push_str("\n\n");
-        }
-        
-        context.push_str("=== FIN DEL CONTEXTO ===\n\n");
-        context.push_str("INSTRUCCIÓN: Responde la pregunta del usuario usando SOLO la información proporcionada en el contexto anterior.\n");
-        context.push_str("Si no encuentras la respuesta en el contexto, indícalo claramente.\n\n");
-        
-        context
     }
 
     pub fn debug_info(&self) {
@@ -369,27 +338,21 @@ mod tests {
     }
 
     #[test]
-    fn quiet_and_verbose_search_agree() {
-        let rag = rag_with(&["qualité audit", "qualité service"]);
-        assert_eq!(rag.search_quiet("audit", 5).len(), rag.search("audit", 5).len());
-    }
-
-    #[test]
     fn finds_term_present_in_single_chunk() {
         let rag = rag_with(&["Politique de la qualité. La qualité est une priorité pour la qualité."]);
-        assert_eq!(rag.search("qualité", 5).len(), 1);
+        assert_eq!(rag.search_quiet("qualité", 5).len(), 1);
     }
 
     #[test]
     fn finds_term_present_in_every_chunk() {
         let rag = rag_with(&["qualité des services", "qualité du produit", "qualité client"]);
-        assert_eq!(rag.search("qualité", 5).len(), 3);
+        assert_eq!(rag.search_quiet("qualité", 5).len(), 3);
     }
 
     #[test]
     fn rarer_term_scores_higher() {
         let rag = rag_with(&["qualité audit", "qualité service", "qualité client"]);
-        let results = rag.search("qualité audit", 3);
+        let results = rag.search_quiet("qualité audit", 3);
         assert_eq!(results[0].0.source, "doc0");
     }
 

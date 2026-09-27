@@ -410,8 +410,12 @@ pub async fn read_page(scraper: &WebScraper, url: &str, refresh: bool) -> Result
         }
     }
     let text = scraper.fetch_url_text(&url).await?;
-    match library::global().upsert(library::EntryKind::Web, &url, &url, &text, "") {
-        Ok(()) => println!("{}", format!("📚 Guardada en la biblioteca: {}", url).bright_black()),
+    let saved = library::global().upsert(library::EntryKind::Web, &url, &url, &text, "");
+    match saved {
+        Ok(()) => {
+            println!("{}", format!("📚 Guardada en la biblioteca: {}", url).bright_black());
+            library::ensure_embeddings(&crate::ollama::OllamaClient::new(), true).await;
+        }
         Err(e) => println!("{}", format!("⚠️ No se pudo guardar en la biblioteca: {:#}", e).bright_yellow()),
     }
     Ok(PageText { url, text, saved_on: None })

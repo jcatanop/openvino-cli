@@ -48,8 +48,20 @@ pub struct AgentsConfig {
     pub chat: ChatConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub library: LibraryConfig,
     #[serde(rename = "agent", default)]
     pub agents: Vec<Agent>,
+}
+
+/// Opciones de la biblioteca: búsqueda por significado (embeddings).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryConfig {
+    /// Modelo de embeddings de Ollama (por defecto nomic-embed-text; "" desactiva la búsqueda por significado)
+    pub embedding_model: Option<String>,
+    /// Similitud mínima (0-1) para que un fragmento cuente como resultado por significado
+    pub min_similarity: Option<f32>,
 }
 
 /// Opciones de los skills.
@@ -227,7 +239,7 @@ impl Agent {
                     }
                     out.for_model
                 } else if name == SEARCH_LIBRARY_TOOL {
-                    library::execute_search_tool(&arguments).0
+                    library::execute_search_tool(client, &arguments).await.0
                 } else if skills::is_skill_tool(&name) {
                     // Los scripts de skills se ejecutan en la carpeta de trabajo del agente
                     skills::execute(&name, &arguments, workspace.root(), approver).await
