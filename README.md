@@ -1,16 +1,29 @@
 # ai-local-cli
 
-Cliente de terminal escrito en Rust para trabajar con modelos de IA locales a través de [Ollama](https://ollama.com). Permite chatear con cualquier modelo instalado, consultar tus propios documentos (RAG), leer páginas web y Wikipedia, y encargar tareas a **agentes** que crean y modifican archivos, coordinados por un **orquestador**.
+Cliente de terminal escrito en Rust para trabajar con modelos de IA **locales** a través de [Ollama](https://ollama.com). Los modelos, tus documentos y los archivos que se generan se quedan en tu equipo; solo se usa internet cuando se lee una página web o se busca en la web.
 
-Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que generan los agentes.
+**Qué puede hacer:**
+
+- **Chatear** con cualquier modelo instalado, con memoria entre sesiones y conversaciones largas que siguen siendo rápidas en CPU.
+- **Consultar tus documentos** (PDF, también escaneados, Markdown, texto e imágenes) y la documentación web que ya leyó, guardados en una **biblioteca** que busca por significado y por palabras. Con `/RAG_only` responde solo con tus documentos.
+- **Buscar en internet y leer páginas** por su cuenta cuando no conoce la respuesta, incluidas las que necesitan JavaScript.
+- **Trabajar con archivos:** preguntar sobre imágenes, analizar datos (CSV, Excel, extractos bancarios OFX) escribiendo y ejecutando Python, transcribir audio y exportar a Word o PDF.
+- **Agentes** que escriben código, textos y diseños en una carpeta de trabajo, coordinados por un **orquestador** que reparte proyectos entre ellos.
+- **Un consejo** de roles (finanzas, legal, usuario, técnico...) que debate una idea y la hace crecer.
+- **Skills** en el formato abierto Agent Skills: crea los tuyos o instala otros con revisión de seguridad.
 
 ## Contenido
 
 - [Requisitos](#requisitos)
-- [Instalación y ejecución](#instalación-y-ejecución)
+- [Instalación y primeros pasos](#instalación-y-primeros-pasos)
 - [Comandos](#comandos)
 - [Chat e historial](#chat-e-historial)
+  - [Memoria entre sesiones](#memoria-entre-sesiones)
+  - [Exportar a Word, PDF, ODT o HTML](#exportar-a-word-pdf-odt-o-html)
 - [Biblioteca: tus documentos y la documentación web (RAG)](#biblioteca-tus-documentos-y-la-documentación-web-rag)
+  - [PDF escaneados e imágenes (OCR)](#pdf-escaneados-e-imágenes-ocr)
+  - [Preguntar sobre una imagen: /image](#preguntar-sobre-una-imagen-image)
+  - [Modo solo documentos: /RAG_only](#modo-solo-documentos-rag_only)
 - [Web y Wikipedia](#web-y-wikipedia)
 - [Búsqueda en internet automática](#búsqueda-en-internet-automática)
 - [Consejo: debatir una idea desde varios roles](#consejo-debatir-una-idea-desde-varios-roles)
@@ -20,7 +33,7 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 - [Agentes](#agentes)
 - [Orquestador de proyectos](#orquestador-de-proyectos)
 - [Seguir trabajando en un proyecto existente](#seguir-trabajando-en-un-proyecto-existente)
-- [Configuración de agentes: agents.toml](#configuración-de-agentes-agentstoml)
+- [Configuración: agents.toml](#configuración-agentstoml)
 - [Elegir modelos para cada rol: /set_agents](#elegir-modelos-para-cada-rol-set_agents)
 - [Rendimiento en CPU](#rendimiento-en-cpu)
 - [Estructura del proyecto](#estructura-del-proyecto)
@@ -28,26 +41,44 @@ Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que gen
 
 ## Requisitos
 
-| Requisito | Para qué | Obligatorio |
+**Imprescindibles:**
+
+| Requisito | Para qué |
+|---|---|
+| [Rust](https://rustup.rs) reciente (probado con 1.95) | Compilar el programa |
+| [Ollama](https://ollama.com) corriendo en `http://localhost:11434` | Ejecutar los modelos |
+| Al menos un modelo de chat | Chatear (ver [primeros pasos](#instalación-y-primeros-pasos)) |
+
+**Modelos recomendados** (los que usa la configuración incluida):
+
+| Modelo | Para qué | Tamaño |
 |---|---|---|
-| [Rust](https://rustup.rs) (edición 2021) | Compilar el programa | Sí |
-| [Ollama](https://ollama.com) corriendo en `http://localhost:11434` | Ejecutar los modelos | Sí |
-| Al menos un modelo de chat (`ollama pull llama3.1:8b`, por ejemplo) | Chatear | Sí |
-| `inkscape` | Revisión visual de SVG (`review_visual`) y prueba de visión de `/set_agents` | No |
-| `firefox` (versión 129 o posterior) | Leer páginas que generan su contenido con JavaScript, y revisión visual de páginas HTML (`review_visual`) | No |
-| `python3` | Prueba de código de `/set_agents` | No |
-| `tesseract` y `pdftoppm` (poppler-utils) | Leer PDF escaneados e imágenes con OCR en `/load` | No |
-| `ffmpeg` | `/image` con formatos distintos de PNG y JPEG | No |
-| `pandoc` (y `libreoffice` para PDF) | Exportar a Word, PDF, ODT o HTML con `/export` | No |
-| `uv` | Crear el entorno de Python de `/data setup` (si no está, usa `python3 -m venv`) | No |
-| `git`, `cmake`, compilador de C++ | Compilar whisper.cpp con `/audio setup` | No |
+| `batiai/gemma4-e4b:q4` | Chat, agentes, orquestador y consejo: rápido en CPU | 5,3 GB |
+| `gemma4:12b` | Visión: `/image` y revisión visual de diseños | 7,6 GB |
+| `nomic-embed-text` | Búsqueda por significado en la biblioteca | 0,3 GB |
 
-Los agentes necesitan modelos que admitan **herramientas** (tool calling) y la revisión visual un modelo con **visión**. `/set_agents` comprueba ambas cosas por ti.
+Puedes usar otros modelos: `/set_agents` los prueba y te ayuda a asignarlos. Los agentes necesitan modelos que admitan **herramientas** (tool calling) y `/image` uno con **visión**.
 
-## Instalación y ejecución
+**Opcionales**, según lo que quieras usar:
+
+| Programa | Para qué |
+|---|---|
+| `firefox` (129 o posterior) | Leer páginas que generan su contenido con JavaScript; revisión visual de páginas HTML |
+| `inkscape` | Revisión visual de SVG y prueba de visión de `/set_agents` |
+| `tesseract` y `pdftoppm` (poppler-utils) | Leer PDF escaneados e imágenes con OCR en `/load` (para español: `tesseract-ocr-spa`) |
+| `ffmpeg` | Transcribir audio con `/audio`; `/image` con formatos distintos de PNG y JPEG |
+| `pandoc` (y `libreoffice` para PDF) | Exportar con `/export` |
+| `python3` y `uv` | Análisis de datos con `/data` (`uv` crea su entorno; si no está, usa `python3 -m venv`) |
+| `git`, `cmake`, compilador de C++ | Compilar whisper.cpp con `/audio setup` |
+| `unzip` | Instalar skills descargados en `.zip` |
+
+## Instalación y primeros pasos
 
 ```bash
-ollama serve          # si Ollama no está corriendo ya como servicio
+ollama serve                              # si Ollama no está corriendo ya como servicio
+ollama pull batiai/gemma4-e4b:q4          # modelo principal
+ollama pull nomic-embed-text              # búsqueda por significado (recomendado)
+ollama pull gemma4:12b                    # visión (opcional)
 cargo run --release
 ```
 
@@ -63,60 +94,67 @@ Al arrancar, el programa comprueba la conexión con Ollama y muestra los modelos
  s. Salir
 ```
 
-Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo generan embeddings (como `nomic-embed-text`) no aparecen porque no sirven para chatear.
+Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo generan embeddings (como `nomic-embed-text`) no aparecen porque no sirven para chatear. Escribe `/help` para ver los comandos.
+
+Instalaciones opcionales, desde el propio programa (cada una pide confirmación antes de descargar nada):
+
+- `/data setup`: pandas y matplotlib para el análisis de datos con gráficos (unos 60-80 MB).
+- `/audio setup`: whisper.cpp y su modelo para transcribir audio (unos 500 MB).
 
 ## Comandos
 
 | Comando | Descripción |
 |---|---|
 | `/help` | Muestra la lista de comandos |
-| `/exit`, `/quit` | Sale del programa |
+| `/exit`, `/quit` | Sale del programa (también Ctrl+D) |
 | **Chat** | |
 | `/switch` | Cambia de modelo con el menú de selección |
 | `/switch <modelo>` | Cambia directamente al modelo indicado |
-| `/clear` | Borra el historial de la conversación actual |
+| `/clear` | Borra la conversación actual |
 | `/show` | Muestra los mensajes de la conversación actual |
 | `/compact` | Resume ya los mensajes antiguos para aligerar la conversación |
+| `/stats` | Modelo, mensajes, tamaño del historial que lee el modelo y contenido de la biblioteca |
+| `/log` | Muestra dónde se guarda el log de la sesión |
+| `/save [nombre]` | Guarda la conversación (sin nombre, lo pregunta; Enter lo genera automáticamente) |
+| `/context [nombre]` | Carga una conversación guardada para continuarla |
+| `/history` | Lista las conversaciones guardadas |
+| **Memoria** | |
 | `/remember <dato>` | Recuerda un dato en todas las sesiones |
 | `/memory` | Muestra lo que el modelo recuerda |
 | `/forget <número>` / `/forget all` | Olvida un dato / todos |
-| `/export <archivo.md> [formato]` | Convierte un Markdown a Word (por defecto), PDF, ODT o HTML |
-| `/export last [formato]` | Exporta la última respuesta del modelo |
-| `/stats` | Modelo actual, número de mensajes y fragmentos de documentos cargados |
-| `/log` | Muestra dónde se guarda el log de la sesión |
-| `/save [nombre]` | Guarda la conversación (si no das nombre, lo pregunta; Enter lo genera automáticamente) |
-| `/context [nombre]` | Carga una conversación guardada para continuarla |
-| `/history` | Lista las conversaciones guardadas |
 | **Biblioteca (RAG)** | |
-| `/load` | Añade a la biblioteca los documentos nuevos o modificados de `./doc_input` |
-| `/library` | Muestra los documentos y páginas guardados en la biblioteca |
+| `/load` | Añade a la biblioteca los documentos nuevos o modificados de `./doc_input` (con OCR si hace falta) |
+| `/library` | Muestra los documentos, páginas y transcripciones guardados |
 | `/library remove <url o ruta>` | Quita una entrada de la biblioteca |
 | `/refresh <url>` | Vuelve a descargar una página guardada |
-| `/RAG_only [on\|off]` | Responder solo con los documentos de `doc_input`, sin conocimiento propio ni internet |
-| **Skills** | |
-| `/skills` | Lista los skills instalados y su estado |
-| `/skill <nombre>` / `/skill off` | Activa un skill para la conversación / desactiva los activados |
-| `/skill new <nombre>` | Crea un skill con ayuda del modelo |
-| `/skill install <carpeta o .zip>` | Revisa la seguridad de un skill descargado e instálalo |
-| `/skill review <nombre>` | Revisa y habilita un skill copiado a mano |
-| `/search <término>` | Busca en la biblioteca (para depurar) |
+| `/search <término>` | Muestra qué fragmentos encuentra una búsqueda (para depurar) |
 | `/debug` | Diagnóstico del índice: fuentes, vocabulario y fragmentos |
+| `/RAG_only [on\|off]` | Responder solo con los documentos de `doc_input`, sin conocimiento propio ni internet |
 | **Web** | |
 | `/web <URL>` | Lee una página web y la resume |
 | `/web <URL> \| <pregunta>` | Lee una página web y responde la pregunta con su contenido |
 | `/wiki <término>` | Busca en Wikipedia en español |
+| **Archivos** | |
 | `/image <ruta> \| <pregunta>` | Pregunta al modelo con visión sobre una imagen |
 | `/data <archivo> \| <pregunta>` | Analiza datos (CSV, Excel, OFX) con un agente que escribe y ejecuta Python |
 | `/data setup` | Instala pandas y matplotlib en un entorno propio para `/data` |
 | `/audio <archivo> \| <instrucción>` | Transcribe un audio con whisper.cpp y trabaja con él |
 | `/audio setup` | Instala whisper.cpp y su modelo |
-| **Agentes** | |
+| `/export <archivo.md> [formato]` | Convierte un Markdown a Word (por defecto), PDF, ODT o HTML |
+| `/export last [formato]` | Exporta la última respuesta del modelo |
+| **Agentes y proyectos** | |
 | `/agents` | Lista los agentes configurados y si su modelo está instalado |
 | `/agent [id] <tarea>` | Encarga una tarea a un agente; sin `id`, usa el primero de `agents.toml` |
 | `/project <descripción>` | El orquestador planifica un proyecto nuevo y lo reparte entre los agentes |
 | `/project <carpeta>: <cambios>` | Aplica cambios a un proyecto existente de `./workspace` |
+| `/council [consejo] <idea>` | Un consejo con varios roles analiza y debate una idea (`/council` solo: lista los consejos) |
 | `/set_agents` | Prueba los modelos locales y asigna el más adecuado a cada rol |
-| `/council [consejo] <idea>` | Un consejo con varios roles analiza y debate una idea |
+| **Skills** | |
+| `/skills` | Lista los skills instalados y su estado |
+| `/skill <nombre>` / `/skill off` | Activa un skill para la conversación / desactiva los activados |
+| `/skill new <nombre>` | Crea un skill con ayuda del modelo |
+| `/skill install <carpeta o .zip>` | Revisa la seguridad de un skill descargado y lo instala |
+| `/skill review <nombre>` | Revisa y habilita un skill copiado a mano |
 
 Si escribes un comando que no existe (por ejemplo, con una errata), el programa lo avisa en lugar de enviarlo al modelo. Un texto que empieza por una ruta, como `/home/usuario/notas.txt`, sí se envía como mensaje.
 
@@ -129,15 +167,40 @@ Si escribes un comando que no existe (por ejemplo, con una errata), el programa 
   ... primera línea
   ... segunda línea """
   ```
-- **Log de la sesión:** cada sesión se registra en `chat_logs/conversacion_<fecha>.txt`. Además de los mensajes, guarda el texto completo de las páginas leídas (con `/web` o cuando el modelo o un agente usan `read_webpage`, hasta 200.000 caracteres por página) y los resultados de las búsquedas, para que puedas reutilizar ese contenido sin volver a descargarlo.
+- **Log de la sesión:** cada sesión se registra en `chat_logs/conversacion_<fecha>.txt`. Además de los mensajes, guarda el texto completo de las páginas leídas (con `/web` o cuando el modelo o un agente usan `read_webpage`, hasta 200.000 caracteres por página), los resultados de las búsquedas y las transcripciones de audio, para que puedas reutilizar ese contenido.
+- **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios. La carpeta se crea la primera vez que se guarda algo.
 - **Conversaciones largas:** en CPU, el modelo lee unos 55 tokens por segundo, así que un historial largo puede tardar minutos en leerse antes de cada respuesta. Para evitarlo:
   - Ollama reutiliza lo que ya leyó mientras el principio de la conversación no cambie; el programa mantiene fijas las instrucciones durante toda la respuesta para no romper esa reutilización (medido: 0,7 s frente a 75 s con un historial de 3.000 tokens).
   - El contenido largo no se queda en el historial: tras responder, la página de `/web` o los fragmentos de la biblioteca añadidos al mensaje se sustituyen por una nota breve (la página sigue en la biblioteca y en el log).
   - Cuando el historial supera unos 24.000 caracteres, los mensajes antiguos se resumen en un párrafo con los datos importantes (nombres, cifras, fechas, decisiones) y se conservan completos los 6 más recientes. `/compact` lo hace en el momento. `/stats` muestra cuánto historial lee el modelo.
   - `/save` y el log guardan siempre la conversación completa, no el resumen.
-- **Memoria entre sesiones:** con `/remember <dato>` el modelo recuerda algo en todas las sesiones (tu nombre, tu empresa, tus preferencias...). Si escribes frases como "recuerda que...", "me llamo...", "prefiero..." o "trabajo en...", al terminar la respuesta te pregunta si quieres que lo recuerde. `/memory` muestra lo que recuerda y `/forget <número>` o `/forget all` lo borra. Los datos se guardan en `memory.json` y se usan en el chat, los agentes y el consejo (no en `/RAG_only`, que solo responde con tus documentos).
-- **Exportar a Word o PDF:** `/export <archivo.md> [docx|pdf|odt|html]` convierte un Markdown (por ejemplo, un informe del consejo o un texto de un agente) y guarda el resultado junto al original; sin formato, genera Word. `/export last [formato]` exporta la última respuesta del modelo (se guarda en `workspace/exports/`). Las rutas relativas se buscan también dentro de `workspace/`, así que basta con `/export council/informe.md pdf`. El PDF se genera con LibreOffice a partir del Word (si no está, con LaTeX).
-- **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios. La carpeta se crea la primera vez que se guarda algo.
+
+### Memoria entre sesiones
+
+Con `/remember <dato>` el modelo recuerda algo en todas las sesiones: tu nombre, tu empresa, tus preferencias...
+
+```
+Tú > Hola, me llamo Norex y trabajo en AppOX. ¿Qué puedes hacer por mí?
+batiai/gemma4-e4b:q4: ...
+💾 ¿Quieres que recuerde esto en próximas sesiones? «Me llamo Norex y trabajo en AppOX» [s/n]: s
+```
+
+- Si escribes frases como "recuerda que...", "me llamo...", "prefiero..." o "trabajo en...", al terminar la respuesta te pregunta si quieres que lo recuerde.
+- `/memory` muestra lo que recuerda; `/forget <número>` o `/forget all` lo borra.
+- Los datos se guardan en `memory.json` y se usan en el chat, los agentes y el consejo (no en `/RAG_only`, que solo responde con tus documentos).
+
+### Exportar a Word, PDF, ODT o HTML
+
+`/export <archivo.md> [docx|pdf|odt|html]` convierte un Markdown (un informe del consejo, un texto de un agente...) y guarda el resultado junto al original; sin formato, genera Word. `/export last [formato]` exporta la última respuesta del modelo (se guarda en `workspace/exports/`).
+
+```
+/export council/plan-cafeteria-20260927-1155.md pdf
+/export last
+```
+
+- Las rutas relativas se buscan también dentro de `workspace/`.
+- Word se genera con `pandoc`; el PDF, con LibreOffice a partir del Word (si no está, con LaTeX).
+- Las listas que los modelos escriben justo debajo de un título se reconocen como listas.
 
 ## Biblioteca: tus documentos y la documentación web (RAG)
 
@@ -147,6 +210,7 @@ La **biblioteca** (`library/`) guarda el texto de tus documentos y de todas las 
 
 - **Tus documentos:** copia tus archivos (`.pdf`, `.md`, `.txt`, `.text`, e imágenes `.png`, `.jpg`, `.tif`...) en `doc_input/` y ejecuta `/load`. Los PDF escaneados (sin texto) y las imágenes se leen con OCR, ver [OCR](#pdf-escaneados-e-imágenes-ocr). Solo se procesan los nuevos o modificados; si borras un archivo de `doc_input/`, el siguiente `/load` lo quita de la biblioteca. Si `doc_input/` no existe, `/load` la crea y te avisa.
 - **Páginas web:** toda página leída con `/web` o con la herramienta `read_webpage` (en el chat o por un agente) se guarda automáticamente.
+- **Transcripciones de audio:** cada audio transcrito con `/audio`.
 
 **Cómo la usa el modelo:**
 
@@ -157,14 +221,14 @@ La **biblioteca** (`library/`) guarda el texto de tus documentos y de todas las 
      ↳ https://tokio.rs/tokio/tutorial/select
   ```
 - Si lee una página que ya está en la biblioteca, usa la copia guardada **sin conectarse a internet**. Solo la descarga de nuevo si le pides explícitamente información actualizada, o si usas `/refresh <url>`.
-- Con modelos que no admiten herramientas, el programa busca en la biblioteca antes de cada mensaje y añade los fragmentos encontrados, como hacía el RAG hasta ahora.
+- Con modelos que no admiten herramientas, el programa busca en la biblioteca antes de cada mensaje y añade los fragmentos encontrados.
 
 **Comandos:**
 
 | Comando | Qué hace |
 |---|---|
 | `/load` | Añade a la biblioteca los documentos nuevos o modificados de `doc_input/` |
-| `/library` | Muestra los documentos y páginas guardados, con su tamaño y fecha |
+| `/library` | Muestra los documentos, páginas y transcripciones guardados, con su tamaño y fecha |
 | `/refresh <url>` | Vuelve a descargar una página y actualiza su copia |
 | `/library remove <url o ruta>` | Quita una página o un documento de la biblioteca |
 | `/search <término>` | Muestra qué fragmentos encuentra una búsqueda (útil para depurar) |
@@ -623,21 +687,31 @@ Recomendaciones:
 - **Revisa el plan antes de confirmarlo.** Si el orquestador propone rehacer archivos que no hacía falta tocar, responde `n` y concreta más los cambios.
 - **Consulta el resultado** abriendo los archivos en `workspace/<proyecto>/` (por ejemplo, `index.html` en el navegador).
 
-## Configuración de agentes: agents.toml
+## Configuración: agents.toml
 
-`agents.toml` define el orquestador, el revisor visual y los agentes. Los cambios se aplican sin reiniciar el programa. Si el archivo no existe, se usa la configuración incluida en el programa.
+`agents.toml` define los agentes y las opciones del chat, el orquestador, la visión, la biblioteca y los skills. Los cambios se aplican sin reiniciar el programa. Si el archivo no existe, se usa la configuración incluida en el programa. Los consejos se configuran aparte, en `councils.toml` (ver [Consejo](#consejo-debatir-una-idea-desde-varios-roles)).
 
 ```toml
 # Chat normal: búsqueda en internet automática
 [chat]
 web_tools = true
 
+# Búsqueda por significado en la biblioteca (opcional; estos son los valores por defecto)
+[library]
+embedding_model = "nomic-embed-text"
+min_similarity = 0.55
+
+# Modelo que revisa y redacta skills (opcional; por defecto, el del orquestador)
+[skills]
+model = "gemma4:12b"
+think = false
+
 # Modelo que planifica /project
 [orchestrator]
 model = "batiai/gemma4-e4b:q4"
 think = false
 
-# Modelo con visión para review_visual
+# Modelo con visión para /image y review_visual
 [vision]
 model = "gemma4:12b"
 think = false
@@ -683,19 +757,33 @@ Cada prueba se ejecuta una sola vez, así que los resultados sirven para descart
 
 ## Rendimiento en CPU
 
-Medidas en un equipo sin GPU dedicada, con 24 GB de RAM:
+Medidas en un equipo sin GPU dedicada, con 8 núcleos y 24 GB de RAM.
 
-| Modelo | Tiempo por paso (modelo ya cargado) |
+**Tiempo por paso de un agente** (modelo ya cargado, respuesta corta):
+
+| Modelo | Tiempo |
 |---|---|
 | `batiai/gemma4-e4b:q4`, `think = false` | ~5 s |
 | `llama3.1:8b` | ~8 s |
 | `gemma4:12b`, `think = false` | ~12 s |
 | `gemma4:12b` con razonamiento | 2 a 6 minutos |
 
+**Tareas completas:**
+
+| Tarea | Tiempo medido |
+|---|---|
+| Leer el texto que recibe el modelo antes de responder | ~55 tokens por segundo (un historial de 17.000 caracteres, casi 1 minuto) |
+| `/project` de 3 tareas | ~9 minutos |
+| `/council` de 5 miembros con una ronda de debate | ~21 minutos |
+| `/data` con una pregunta sobre un extracto | ~5 minutos |
+| `/image` con `gemma4:12b` | 40 segundos a 2 minutos |
+| `/audio` (whisper `small`) | 8,4 minutos de audio en 140 segundos |
+| OCR de un PDF escaneado | unos segundos por página |
+
 - Los pasos que escriben archivos largos tardan más (de 20 s a 3 minutos).
-- Un `/project` de 3 tareas tarda unos 9 minutos. Cada revisión visual con `gemma4:12b` añade 1-2 minutos.
 - Desactivar el razonamiento (`think = false`) es lo que más acelera los modelos que lo tienen.
 - Si varios agentes usan el mismo modelo, no hay que cargar otro en memoria al pasar de uno a otro.
+- Evita ejecutar dos cosas pesadas a la vez (por ejemplo, transcribir audio mientras el modelo genera): compiten por la CPU y ambas tardan varias veces más.
 
 ## Estructura del proyecto
 
@@ -723,14 +811,26 @@ src/
 ├── council.rs       # Consejo (/council): roles, debate y síntesis
 ├── skills.rs        # Skills: carga, validación, herramientas y registro de confianza
 └── skill_review.rs  # Revisión de seguridad de skills descargados
-agents.toml          # Configuración de agentes
+agents.toml          # Configuración de agentes, chat, visión, biblioteca y skills
 councils.toml        # Consejos y sus miembros
-doc_input/           # Tus documentos para la biblioteca (se crea con /load)
-library/             # Biblioteca: texto de documentos y páginas web (se crea al guardar)
-skills/              # Skills instalados y creados (se crea al instalar o crear uno)
-workspace/           # Archivos creados por los agentes (se crea al usarlos)
+```
+
+Carpetas y archivos de datos (todos en `.gitignore`; se crean cuando se usan):
+
+```
+doc_input/           # Tus documentos para la biblioteca (/load)
+library/             # Biblioteca: texto de documentos, páginas y transcripciones, y sus vectores
+workspace/           # Carpeta de trabajo de los agentes y proyectos
+├── council/         # Informes de /council
+├── data/            # CSV preparados, scripts y gráficos de /data
+├── audio/           # Transcripciones de /audio
+└── exports/         # Respuestas exportadas con /export last
+skills/              # Skills instalados y creados
 chat_logs/           # Logs de cada sesión
-conversaciones/      # Conversaciones guardadas (se crea al guardar)
+conversaciones/      # Conversaciones guardadas (/save)
+memory.json          # Memoria entre sesiones (/remember)
+.venv-data/          # Entorno de Python de /data setup
+.whisper/            # whisper.cpp y su modelo (/audio setup)
 ```
 
 Para ejecutar los tests: `cargo test`.
@@ -744,3 +844,4 @@ Para ejecutar los tests: `cargo test`.
 - **Páginas con JavaScript:** se leen con Firefox si está instalado; sin Firefox, esas páginas devuelven poco o ningún texto. Las páginas que requieren iniciar sesión o resolver un captcha no se pueden leer.
 - **Búsqueda web:** depende de que DuckDuckGo no bloquee las consultas; con muchas búsquedas seguidas puede bloquearlas durante un rato. Configurar Brave Search como alternativa evita quedarse sin búsqueda.
 - **Ejecución secuencial:** los agentes trabajan uno tras otro, no en paralelo.
+- **Cifras de los modelos:** fuera de `/data` (que calcula con Python), los modelos pueden inventar datos; el consejo los marca como supuestos, pero conviene comprobarlos.
