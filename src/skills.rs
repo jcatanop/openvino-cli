@@ -379,12 +379,10 @@ async fn try_execute(name: &str, args: &Value, workspace: &Path, approver: &mut 
                 bail!("El usuario rechazó ejecutar el script '{}'", relative);
             }
             fs::create_dir_all(workspace)?;
-            let child = tokio::process::Command::new(&program)
-                .args(&command_args)
-                .current_dir(workspace)
-                .env("SKILL_DIR", &skill.dir)
-                .kill_on_drop(true)
-                .output();
+            let mut child = tokio::process::Command::new(&program);
+            child.args(&command_args).current_dir(workspace).env("SKILL_DIR", &skill.dir).kill_on_drop(true);
+            crate::data::apply_python_environment(&mut child);
+            let child = child.output();
             let output = tokio::time::timeout(SCRIPT_TIMEOUT, child).await
                 .map_err(|_| anyhow::anyhow!("El script superó el límite de {} s", SCRIPT_TIMEOUT.as_secs()))??;
             Ok(truncate(&format!(

@@ -107,12 +107,10 @@ impl Workspace {
     }
 
     async fn run_command(&self, command: &str) -> Result<String> {
-        let child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(&self.root)
-            .kill_on_drop(true)
-            .output();
+        let mut child = tokio::process::Command::new("sh");
+        child.arg("-c").arg(command).current_dir(&self.root).kill_on_drop(true);
+        crate::data::apply_python_environment(&mut child);
+        let child = child.output();
         let output = tokio::time::timeout(COMMAND_TIMEOUT, child)
             .await
             .map_err(|_| anyhow::anyhow!("El comando superó el límite de {} s", COMMAND_TIMEOUT.as_secs()))??;

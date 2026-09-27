@@ -204,10 +204,24 @@ pub fn profile(table: &Table, csv_path: &Path) -> String {
 /// Python con el que se ejecutan los análisis: el del entorno de /data setup si existe.
 pub fn python_command() -> String {
     let venv_python = Path::new(VENV_DIR).join("bin/python");
-    match venv_python.canonicalize() {
+    // Ruta absoluta SIN resolver el enlace simbólico: bin/python apunta al Python del sistema y,
+    // si se resolviera, se ejecutaría ese Python fuera del entorno (sin sus paquetes)
+    match std::path::absolute(&venv_python) {
         Ok(path) if path.exists() => path.display().to_string(),
         _ => "python3".to_string(),
     }
+}
+
+/// Aplica el entorno de /data setup (si existe) a un comando: su carpeta bin/ va primero en el
+/// PATH, así `python` y `python3` usan el entorno aunque el modelo no escriba la ruta completa.
+pub fn apply_python_environment(command: &mut tokio::process::Command) {
+    let Ok(venv) = std::path::absolute(VENV_DIR) else { return };
+    if !venv.join("bin/python").exists() {
+        return;
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    command.env("PATH", format!("{}:{}", venv.join("bin").display(), path));
+    command.env("VIRTUAL_ENV", &venv);
 }
 
 /// ¿Hay pandas y matplotlib en el Python que se usará?

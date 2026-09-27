@@ -676,22 +676,37 @@ impl ModelCLI {
             println!("{}", format!("✅ pandas y matplotlib ya están disponibles ({}).", data::python_command()).bright_green());
             return Ok(());
         }
-        println!("{}", "Se creará un entorno de Python propio del programa en ./.venv-data (no modifica el Python del sistema)".bright_yellow());
+        println!("{}", "Se creará un entorno de Python propio del programa en ./.venv-data con uv (no modifica el Python del sistema)".bright_yellow());
         println!("{}", "y se descargarán desde PyPI pandas y matplotlib con sus dependencias (unos 60-80 MB).".bright_yellow());
         if !ask_yes_no("¿Instalar?") {
             println!("{}", "No se instaló nada. /data seguirá funcionando con Python estándar, sin gráficos.".bright_black());
             return Ok(());
         }
         let venv = Path::new(data::VENV_DIR);
-        if !venv.join("bin/python").exists() {
-            let status = tokio::process::Command::new("python3").args(["-m", "venv"]).arg(venv).status().await
-                .context("No se pudo ejecutar python3 -m venv")?;
-            anyhow::ensure!(status.success(), "No se pudo crear el entorno ({}). En Debian/Ubuntu: sudo apt install python3-venv", venv.display());
+        let uv_available = tokio::process::Command::new("uv").arg("--version").output().await.is_ok_and(|o| o.status.success());
+        if uv_available {
+            // Con uv: entorno e instalación mucho más rápidos que venv + pip
+            if !venv.join("bin/python").exists() {
+                let status = tokio::process::Command::new("uv").arg("venv").arg(venv).status().await
+                    .context("No se pudo ejecutar uv venv")?;
+                anyhow::ensure!(status.success(), "uv no pudo crear el entorno {}", venv.display());
+            }
+            let status = tokio::process::Command::new("uv").args(["pip", "install", "--python"]).arg(venv.join("bin/python"))
+                .args(["pandas", "matplotlib"]).status().await
+                .context("No se pudo ejecutar uv pip install")?;
+            anyhow::ensure!(status.success(), "uv no pudo instalar pandas y matplotlib (¿hay conexión a internet?)");
+        } else {
+            println!("{}", "   (uv no está instalado; se usa python3 -m venv y pip)".bright_black());
+            if !venv.join("bin/python").exists() {
+                let status = tokio::process::Command::new("python3").args(["-m", "venv"]).arg(venv).status().await
+                    .context("No se pudo ejecutar python3 -m venv")?;
+                anyhow::ensure!(status.success(), "No se pudo crear el entorno ({}). En Debian/Ubuntu: sudo apt install python3-venv", venv.display());
+            }
+            let status = tokio::process::Command::new(venv.join("bin/pip"))
+                .args(["install", "--disable-pip-version-check", "pandas", "matplotlib"]).status().await
+                .context("No se pudo ejecutar pip")?;
+            anyhow::ensure!(status.success(), "pip no pudo instalar pandas y matplotlib (¿hay conexión a internet?)");
         }
-        let status = tokio::process::Command::new(venv.join("bin/pip"))
-            .args(["install", "--disable-pip-version-check", "pandas", "matplotlib"]).status().await
-            .context("No se pudo ejecutar pip")?;
-        anyhow::ensure!(status.success(), "pip no pudo instalar pandas y matplotlib (¿hay conexión a internet?)");
         anyhow::ensure!(data::has_analysis_libraries().await, "La instalación terminó, pero pandas o matplotlib no se pueden importar");
         println!("{}", "✅ Listo: /data usará pandas y podrá generar gráficos.".bright_green());
         self.append_to_log("Sistema", "Instalados pandas y matplotlib en ./.venv-data")?;
