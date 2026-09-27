@@ -1,6 +1,6 @@
 use anyhow::Result;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use colored::*;
 use futures_util::StreamExt;
 use chrono::Local;
@@ -9,7 +9,7 @@ use crate::ollama::{OllamaClient, ChatRequest, Message, ModelInfo};
 use crate::rag::RAGSystem;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
-use crate::agent::{Agent, ConsoleApprover};
+use crate::agent::{load_agents, split_agent_task, ConsoleApprover, AGENTS_FILE};
 use crate::tools::Workspace;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
@@ -190,17 +190,50 @@ impl ModelCLI {
         Ok(())
     }
 
-    /// Ejecuta el agente de código con el modelo actual sobre la carpeta ./workspace.
-    pub async fn run_code_agent(&mut self, task: &str) -> Result<()> {
-        let workspace = Workspace::new(WORKSPACE_DIR)?;
-        let agent = Agent::code(&self.model);
-        println!("{}", format!("🤖 {} con {} en {}", agent.name, agent.model, workspace.root().display()).bright_green());
-        println!("{}", "   Te pediré confirmación antes de escribir archivos o ejecutar comandos.".bright_black());
-        self.append_to_log("Usuario (/agente)", task)?;
+    /// Ejecuta "/agente [id] <tarea>" con el agente indicado (o el primero de agents.toml).
+    pub async fn run_agent(&mut self, input: &str) -> Result<()> {
+        let agents = load_agents(Path::new(AGENTS_FILE))?;
+        let (agent, task) = split_agent_task(&agents, input);
+        if task.is_empty() {
+            anyhow::bail!("Falta la tarea. Uso: /agente {} <tarea>", agent.id);
+        }
+        let model = agent.model.clone().unwrap_or_else(|| self.model.clone());
+        if !matches!(self.client.verify_model(&model).await, Ok(true)) {
+            anyhow::bail!(
+                "El modelo '{}' del {} no está instalado. Cámbialo en {} o descárgalo con: ollama pull {}",
+                model, agent.name, AGENTS_FILE, model
+            );
+        }
 
-        let summary = agent.run(&self.client, &workspace, task, &mut ConsoleApprover::new()).await?;
+        let workspace = Workspace::new(WORKSPACE_DIR)?;
+        println!("{}", format!("🤖 {} con {} en {}", agent.name, model, workspace.root().display()).bright_green());
+        println!("{}", "   Te pediré confirmación antes de escribir archivos o ejecutar comandos.".bright_black());
+        self.append_to_log(&format!("Usuario (/agente {})", agent.id), task)?;
+
+        let summary = agent.run(&self.client, &model, &workspace, task, &mut ConsoleApprover::new()).await?;
         println!("\n{} {}", format!("{}:", agent.name).bright_blue(), summary);
         self.append_to_log(&agent.name, &summary)?;
+        Ok(())
+    }
+
+    /// Muestra los agentes de agents.toml y si su modelo está instalado.
+    pub async fn list_agents(&self) -> Result<()> {
+        let agents = load_agents(Path::new(AGENTS_FILE))?;
+        let installed: Vec<String> = self.client.get_available_models().await.into_iter().map(|m| m.name).collect();
+
+        println!("\n{}", format!("=== AGENTES ({}) ===", AGENTS_FILE).bright_yellow());
+        for (i, agent) in agents.iter().enumerate() {
+            let model = match &agent.model {
+                Some(m) if installed.contains(m) => m.bright_green().to_string(),
+                Some(m) => format!("{} {}", m.bright_red(), "(no instalado)".bright_red()),
+                None => format!("{} (modelo del chat)", self.model).bright_green().to_string(),
+            };
+            let default = if i == 0 { " [por defecto]".bright_black().to_string() } else { String::new() };
+            println!("{}{}  {}", agent.id.bright_cyan(), default, agent.name);
+            println!("   Modelo: {}", model);
+            println!("   Herramientas: {}", agent.tools.join(", ").bright_black());
+        }
+        println!("\n{}", "Uso: /agente <id> <tarea>   (edita agents.toml para cambiar modelos o instrucciones)".bright_black());
         Ok(())
     }
 
@@ -232,7 +265,8 @@ impl ModelCLI {
         println!("{}  - Leer una página web", "/web <URL>".bright_cyan());
         println!("{}  - Leer web y preguntar", "/web <URL> | <pregunta>".bright_cyan());
         println!("{}  - Buscar en Wikipedia", "/wiki <término>".bright_cyan());
-        println!("{}  - Agente de código en ./workspace", "/agente <tarea>".bright_cyan());
+        println!("{}  - Listar agentes de agents.toml", "/agentes".bright_cyan());
+        println!("{}  - Encargar una tarea a un agente en ./workspace", "/agente [id] <tarea>".bright_cyan());
         println!("{}  - Cambiar de modelo", "/switch <modelo>".bright_cyan());
         println!("{}  - Guardar conversación", "/save [nombre]".bright_cyan());
         println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());

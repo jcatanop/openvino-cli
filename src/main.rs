@@ -214,14 +214,20 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
+            "/agentes" => {
+                if let Err(e) = cli.list_agents().await {
+                    println!("{}: {:#}", "Error".bright_red(), e);
+                }
+                continue;
+            }
             cmd if cmd.starts_with("/agente ") => {
                 let task = cmd.trim_start_matches("/agente ").trim();
                 if !task.is_empty() {
-                    if let Err(e) = cli.run_code_agent(task).await {
-                        println!("{}: {}", "Error".bright_red(), e);
+                    if let Err(e) = cli.run_agent(task).await {
+                        println!("{}: {:#}", "Error".bright_red(), e);
                     }
                 } else {
-                    println!("{}", "Uso: /agente <tarea>".bright_yellow());
+                    println!("{}", "Uso: /agente [id] <tarea>".bright_yellow());
                 }
                 continue;
             }

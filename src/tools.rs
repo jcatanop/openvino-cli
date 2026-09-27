@@ -196,8 +196,18 @@ pub fn definitions() -> Vec<Value> {
     ]
 }
 
+pub const TOOL_NAMES: [&str; 4] = ["list_files", "read_file", "write_file", "run_command"];
+
 pub fn is_known_tool(name: &str) -> bool {
-    matches!(name, "list_files" | "read_file" | "write_file" | "run_command")
+    TOOL_NAMES.contains(&name)
+}
+
+/// Definiciones de solo las herramientas indicadas.
+pub fn definitions_for(allowed: &[String]) -> Vec<Value> {
+    definitions()
+        .into_iter()
+        .filter(|d| d.pointer("/function/name").and_then(|n| n.as_str()).is_some_and(|n| allowed.iter().any(|a| a == n)))
+        .collect()
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {

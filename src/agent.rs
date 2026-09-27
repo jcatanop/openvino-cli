@@ -1,38 +1,95 @@
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use colored::*;
+use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::{self, Write};
+use std::path::Path;
+use std::time::Instant;
 
 use crate::ollama::{AgentMessage, FunctionCall, OllamaClient, ToolCall};
 use crate::tools::{self, Approver, Workspace};
 
 const MAX_STEPS: usize = 25;
+pub const AGENTS_FILE: &str = "./agents.toml";
+/// Configuración por defecto, usada si no existe agents.toml
+const DEFAULT_AGENTS: &str = include_str!("../agents.toml");
 
-pub const CODE_AGENT_PROMPT: &str = "Eres un agente de programación que trabaja dentro de un workspace local.
-Dispones de herramientas para listar, leer y escribir archivos y para ejecutar comandos de shell.
+/// Reglas comunes a todos los agentes: cómo trabajar con las herramientas y el workspace.
+const COMMON_RULES: &str = "Trabajas dentro de un workspace local mediante herramientas.
 
 Reglas:
-- Usa SIEMPRE las herramientas para actuar: crea o modifica archivos con write_file en lugar de mostrar el código en tu respuesta.
+- Usa SIEMPRE las herramientas para actuar: crea o modifica archivos con write_file en lugar de mostrar su contenido en tu respuesta.
 - Antes de modificar un archivo existente, léelo con read_file. write_file reemplaza el archivo completo.
 - Todas las rutas son relativas a la raíz del workspace.
-- Cuando sea posible, verifica tu trabajo con run_command (compilar, ejecutar tests o el programa).
 - Si una herramienta devuelve un error, corrige el problema y vuelve a intentarlo.
-- Si un comando falla con código 127 (comando no encontrado), prueba una alternativa (p. ej. python3 en lugar de python) antes de rendirte.
 - Cuando termines, responde sin llamar herramientas con un resumen breve de lo que hiciste, en español.";
 
+#[derive(Debug, Deserialize)]
+struct AgentsFile {
+    #[serde(rename = "agent", default)]
+    agents: Vec<Agent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Agent {
+    pub id: String,
     pub name: String,
-    pub model: String,
-    pub system_prompt: String,
+    /// Si es None, se usa el modelo seleccionado en el chat
+    pub model: Option<String>,
+    pub tools: Vec<String>,
+    pub prompt: String,
+}
+
+/// Lee los agentes de agents.toml (o la configuración por defecto si no existe) y los valida.
+pub fn load_agents(path: &Path) -> Result<Vec<Agent>> {
+    let content = if path.exists() {
+        std::fs::read_to_string(path).with_context(|| format!("No se pudo leer {}", path.display()))?
+    } else {
+        DEFAULT_AGENTS.to_string()
+    };
+    parse_agents(&content).with_context(|| format!("Error en {}", path.display()))
+}
+
+fn parse_agents(content: &str) -> Result<Vec<Agent>> {
+    let agents = toml::from_str::<AgentsFile>(content)?.agents;
+    if agents.is_empty() {
+        bail!("no hay ningún [[agent]] definido");
+    }
+    let mut ids = HashSet::new();
+    for agent in &agents {
+        if agent.id.trim().is_empty() || agent.id.contains(char::is_whitespace) {
+            bail!("el id '{}' no es válido: no puede estar vacío ni tener espacios", agent.id);
+        }
+        if !ids.insert(agent.id.as_str()) {
+            bail!("el id '{}' está repetido", agent.id);
+        }
+        if let Some(tool) = agent.tools.iter().find(|t| !tools::is_known_tool(t)) {
+            bail!("el agente '{}' usa una herramienta desconocida: '{}' (disponibles: {})",
+                agent.id, tool, tools::TOOL_NAMES.join(", "));
+        }
+        if agent.prompt.trim().is_empty() {
+            bail!("el agente '{}' no tiene prompt", agent.id);
+        }
+    }
+    Ok(agents)
+}
+
+/// Separa "/agente <id> <tarea>" en el agente y la tarea. Si la primera palabra no es un id,
+/// se usa el primer agente de la lista con el texto completo como tarea.
+pub fn split_agent_task<'a>(agents: &'a [Agent], input: &'a str) -> (&'a Agent, &'a str) {
+    let input = input.trim();
+    let (first, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    match agents.iter().find(|a| a.id == first) {
+        Some(agent) => (agent, rest.trim()),
+        None => (&agents[0], input),
+    }
 }
 
 impl Agent {
-    pub fn code(model: &str) -> Self {
-        Self {
-            name: "Agente de código".to_string(),
-            model: model.to_string(),
-            system_prompt: CODE_AGENT_PROMPT.to_string(),
-        }
+    fn system_prompt(&self) -> String {
+        format!("{}\n\n{}", self.prompt.trim(), COMMON_RULES)
     }
 
     /// Ejecuta una tarea: el modelo pide herramientas, se ejecutan y se le devuelven los
@@ -40,19 +97,22 @@ impl Agent {
     pub async fn run(
         &self,
         client: &OllamaClient,
+        model: &str,
         workspace: &Workspace,
         task: &str,
         approver: &mut dyn Approver,
     ) -> Result<String> {
-        let tool_definitions = tools::definitions();
+        let tool_definitions = tools::definitions_for(&self.tools);
         let mut messages = vec![
-            AgentMessage::new("system", &self.system_prompt),
+            AgentMessage::new("system", self.system_prompt()),
             AgentMessage::new("user", task),
         ];
 
         for step in 1..=MAX_STEPS {
-            println!("{}", format!("⏳ [{}] paso {}: {} está pensando...", self.name, step, self.model).bright_black());
-            let mut reply = client.chat_with_tools(&self.model, &messages, &tool_definitions).await?;
+            println!("{}", format!("⏳ [{}] paso {}: {} está pensando...", self.name, step, model).bright_black());
+            let started = Instant::now();
+            let mut reply = client.chat_with_tools(model, &messages, &tool_definitions).await?;
+            println!("{}", format!("   ({} s)", started.elapsed().as_secs()).bright_black());
 
             if reply.tool_calls.is_empty() {
                 reply.tool_calls = parse_text_tool_calls(&reply.content);
@@ -69,14 +129,19 @@ impl Agent {
             for call in calls {
                 let FunctionCall { name, arguments } = call.function;
                 println!("{}", format!("🔧 {}({})", name, summarize_args(&arguments)).bright_cyan());
-                let output = workspace.execute(&name, &arguments, approver).await;
+                // El modelo puede intentar usar herramientas que no se le ofrecieron
+                let output = if self.tools.contains(&name) {
+                    workspace.execute(&name, &arguments, approver).await
+                } else {
+                    format!("Error: no tienes permiso para usar '{}'. Herramientas disponibles: {}", name, self.tools.join(", "))
+                };
                 let first_line = output.lines().next().unwrap_or("");
                 println!("{}", format!("   ↳ {}", first_line.chars().take(120).collect::<String>()).bright_black());
                 messages.push(AgentMessage::tool_result(&name, output));
             }
         }
 
-        anyhow::bail!("El agente no terminó tras {} pasos. Prueba a dividir la tarea en partes más pequeñas.", MAX_STEPS)
+        bail!("El agente no terminó tras {} pasos. Prueba a dividir la tarea en partes más pequeñas.", MAX_STEPS)
     }
 }
 
@@ -172,6 +237,33 @@ impl Approver for ConsoleApprover {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn default_agents_file_is_valid() {
+        let agents = parse_agents(DEFAULT_AGENTS).unwrap();
+        let ids: Vec<_> = agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["codigo", "textos", "diseno"]);
+    }
+
+    #[test]
+    fn rejects_invalid_agent_config() {
+        let agent = |id: &str, tools: &str| format!("[[agent]]\nid = \"{}\"\nname = \"X\"\ntools = [{}]\nprompt = \"p\"\n", id, tools);
+        assert!(parse_agents("").is_err());
+        assert!(parse_agents(&agent("a", "\"borrar_todo\"")).is_err());
+        assert!(parse_agents(&agent("con espacio", "")).is_err());
+        assert!(parse_agents(&format!("{}{}", agent("a", ""), agent("a", ""))).is_err());
+        let ok = parse_agents(&agent("a", "\"read_file\"")).unwrap();
+        assert_eq!(ok[0].model, None);
+    }
+
+    #[test]
+    fn splits_agent_id_from_task() {
+        let agents = parse_agents(DEFAULT_AGENTS).unwrap();
+        let (agent, task) = split_agent_task(&agents, "textos Escribe un eslogan");
+        assert_eq!((agent.id.as_str(), task), ("textos", "Escribe un eslogan"));
+        let (agent, task) = split_agent_task(&agents, "Crea main.py");
+        assert_eq!((agent.id.as_str(), task), ("codigo", "Crea main.py"));
+    }
 
     #[test]
     fn parses_tool_call_written_as_text() {
