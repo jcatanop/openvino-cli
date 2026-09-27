@@ -69,6 +69,7 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/switch <modelo>` | Cambia directamente al modelo indicado |
 | `/clear` | Borra el historial de la conversación actual |
 | `/show` | Muestra los mensajes de la conversación actual |
+| `/compact` | Resume ya los mensajes antiguos para aligerar la conversación |
 | `/stats` | Modelo actual, número de mensajes y fragmentos de documentos cargados |
 | `/log` | Muestra dónde se guarda el log de la sesión |
 | `/save [nombre]` | Guarda la conversación (si no das nombre, lo pregunta; Enter lo genera automáticamente) |
@@ -112,6 +113,11 @@ Si escribes un comando que no existe (por ejemplo, con una errata), el programa 
   ... segunda línea """
   ```
 - **Log de la sesión:** cada sesión se registra en `chat_logs/conversacion_<fecha>.txt`. Además de los mensajes, guarda el texto completo de las páginas leídas (con `/web` o cuando el modelo o un agente usan `read_webpage`, hasta 200.000 caracteres por página) y los resultados de las búsquedas, para que puedas reutilizar ese contenido sin volver a descargarlo.
+- **Conversaciones largas:** en CPU, el modelo lee unos 55 tokens por segundo, así que un historial largo puede tardar minutos en leerse antes de cada respuesta. Para evitarlo:
+  - Ollama reutiliza lo que ya leyó mientras el principio de la conversación no cambie; el programa mantiene fijas las instrucciones durante toda la respuesta para no romper esa reutilización (medido: 0,7 s frente a 75 s con un historial de 3.000 tokens).
+  - El contenido largo no se queda en el historial: tras responder, la página de `/web` o los fragmentos de la biblioteca añadidos al mensaje se sustituyen por una nota breve (la página sigue en la biblioteca y en el log).
+  - Cuando el historial supera unos 24.000 caracteres, los mensajes antiguos se resumen en un párrafo con los datos importantes (nombres, cifras, fechas, decisiones) y se conservan completos los 6 más recientes. `/compact` lo hace en el momento. `/stats` muestra cuánto historial lee el modelo.
+  - `/save` y el log guardan siempre la conversación completa, no el resumen.
 - **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios. La carpeta se crea la primera vez que se guarda algo.
 
 ## Biblioteca: tus documentos y la documentación web (RAG)
@@ -189,8 +195,9 @@ batiai/gemma4-e4b:q4: No encontré esa información en los documentos proporcion
 
 ## Web y Wikipedia
 
-- `/web https://ejemplo.com` descarga la página, extrae su texto y pide al modelo un resumen. La página queda guardada en la biblioteca; si ya estaba, se usa la copia guardada (para actualizarla: `/refresh <url>`).
-- `/web https://ejemplo.com | ¿Qué dice sobre los precios?` responde la pregunta usando solo el contenido de la página.
+- `/web https://ejemplo.com` descarga la página, extrae su texto y pide al modelo un resumen de sus primeros 12.000 caracteres. La página queda guardada en la biblioteca; si ya estaba, se usa la copia guardada (para actualizarla: `/refresh <url>`).
+- `/web https://ejemplo.com | ¿Qué dice sobre los precios?` responde la pregunta usando solo el contenido de la página: el modelo recibe el principio de la página y los fragmentos relacionados con la pregunta (búsqueda por significado y por palabras dentro de esa página), no la página entera. Así una página larga no tarda minutos en leerse.
+- En ambos casos, el texto completo de la página queda en el log de la sesión.
 - `/wiki inteligencia artificial` busca el artículo en Wikipedia en español y responde con su resumen.
 
 ### Páginas con JavaScript

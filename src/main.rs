@@ -110,8 +110,12 @@ async fn main() -> Result<()> {
                 break;
             }
             "/clear" => {
-                cli.messages.clear();
+                cli.clear_history();
                 println!("{}", "🧹 Historial de conversación limpiado.".bright_yellow());
+                continue;
+            }
+            "/compact" => {
+                cli.maybe_compact(true).await;
                 continue;
             }
             "/help" => {

@@ -20,6 +20,20 @@ use crate::chat_log;
 use crate::benchmark;
 
 pub const WORKSPACE_DIR: &str = "./workspace";
+/// Historial a partir del cual se resumen los mensajes antiguos. En CPU el modelo lee unos 55
+/// tokens/s: 24.000 caracteres (~5.000 tokens) son ~1,5 min si Ollama no puede reutilizar su caché.
+const COMPACT_THRESHOLD_CHARS: usize = 24_000;
+/// Mensajes recientes que nunca se resumen
+const KEEP_RECENT_MESSAGES: usize = 6;
+const SUMMARY_PROMPT: &str = "Resume la conversación para que el asistente pueda continuarla sin los mensajes originales. \
+Conserva los datos concretos: nombres, cifras, fechas, decisiones, preferencias del usuario, archivos o URLs mencionados \
+y tareas pendientes. Si hay un resumen anterior, intégralo. Escribe en español, en viñetas, máximo 300 palabras.";
+/// /web: caracteres de la página para un resumen, o si la página es corta
+const WEB_SUMMARY_CHARS: usize = 12_000;
+/// /web con pregunta: inicio de la página y fragmentos relevantes que se envían
+const WEB_PAGE_START_CHARS: usize = 2_500;
+const WEB_QUESTION_FRAGMENTS: usize = 5;
+
 /// Fragmentos de documentos que recibe el modelo en modo /RAG_only
 const RAG_ONLY_FRAGMENTS: usize = 5;
 const RAG_ONLY_NOT_FOUND: &str = "No encontré esa información en los documentos proporcionados.";
@@ -56,6 +70,9 @@ pub struct ModelCLI {
     rag_only: bool,
     /// Skills activados a mano con /skill <nombre> para esta conversación
     active_skills: Vec<String>,
+    /// Resumen de los mensajes antiguos (conversaciones largas) y cuántos mensajes cubre
+    summary: Option<String>,
+    summarized: usize,
 }
 
 impl ModelCLI {
@@ -101,6 +118,8 @@ impl ModelCLI {
             models_without_tools: HashSet::new(),
             rag_only: false,
             active_skills: Vec::new(),
+            summary: None,
+            summarized: 0,
         }
     }
 
@@ -109,6 +128,13 @@ impl ModelCLI {
     }
 
     pub async fn send_message(&mut self, user_input: String) -> Result<()> {
+        self.send_message_with_history(user_input, None).await
+    }
+
+    /// Envía un mensaje. `history_text`: versión breve que se guarda en el historial en lugar
+    /// del mensaje completo (p. ej. /web envía la página, pero en el historial queda una nota),
+    /// para que los mensajes siguientes no tengan que volver a leer ese contenido.
+    async fn send_message_with_history(&mut self, user_input: String, history_text: Option<String>) -> Result<()> {
         self.append_to_log("Usuario", &user_input)?;
         if self.rag_only {
             return self.answer_from_documents_only(user_input).await;
@@ -143,13 +169,20 @@ impl ModelCLI {
                 final_message.chars().take(500).collect::<String>()).bright_black());
         }
 
+        // Lo que quedará en el historial: sin el contexto de la biblioteca ni el contenido largo
+        let stored_message = history_text.unwrap_or_else(|| user_input.clone());
         self.messages.push(Message {
             role: "user".to_string(),
             content: final_message,
         });
+        self.maybe_compact(false).await;
 
         println!("{}", format!("\n🤖 {} está pensando...", self.model).bright_green());
-        let assistant_response = self.answer_with_tools().await?;
+        let assistant_response = self.answer_with_tools().await;
+        if let Some(last) = self.messages.iter_mut().rev().find(|m| m.role == "user") {
+            last.content = stored_message;
+        }
+        let assistant_response = assistant_response?;
         self.append_to_log(&self.model, &assistant_response)?;
 
         self.messages.push(Message {
@@ -163,6 +196,85 @@ impl ModelCLI {
         }
 
         Ok(())
+    }
+
+    /// Para /web con pregunta: el inicio de la página y los fragmentos relevantes para la pregunta
+    /// (búsqueda híbrida solo en esa página). Si la página es corta, se envía entera.
+    async fn page_content_for_question(&self, url: &str, text: &str, question: &str) -> String {
+        if text.chars().count() <= WEB_SUMMARY_CHARS {
+            return text.to_string();
+        }
+        let hits = library::hybrid_search(&self.client, question, WEB_QUESTION_FRAGMENTS, library::SearchFilter::Source(url.to_string())).await;
+        if hits.is_empty() {
+            return format!("{}\n\n[La página continúa; no se encontraron fragmentos relacionados con la pregunta.]",
+                text.chars().take(WEB_SUMMARY_CHARS).collect::<String>());
+        }
+        let mut content = format!("INICIO DE LA PÁGINA:\n{}\n\nFRAGMENTOS RELACIONADOS CON LA PREGUNTA:\n",
+            text.chars().take(WEB_PAGE_START_CHARS).collect::<String>());
+        for hit in &hits {
+            content.push_str(&format!("\n---\n{}\n", hit.chunk.text.trim()));
+        }
+        content
+    }
+
+    /// Mensajes que se envían al modelo: el resumen de lo antiguo (si lo hay) y los mensajes recientes.
+    fn history_for_model(&self) -> Vec<AgentMessage> {
+        let mut history = Vec::new();
+        if let Some(summary) = &self.summary {
+            history.push(AgentMessage::new("system", format!(
+                "RESUMEN DE LA CONVERSACIÓN ANTERIOR (los mensajes originales ya no se muestran):\n{}", summary)));
+        }
+        history.extend(self.messages[self.summarized.min(self.messages.len())..].iter().map(|m| AgentMessage::new(&m.role, &m.content)));
+        history
+    }
+
+    fn history_chars(&self) -> usize {
+        self.summary.as_ref().map_or(0, |s| s.chars().count())
+            + self.messages[self.summarized.min(self.messages.len())..].iter().map(|m| m.content.chars().count()).sum::<usize>()
+    }
+
+    /// Si el historial es largo, resume los mensajes antiguos en un párrafo y conserva los
+    /// recientes. `force`: resumir aunque no se haya superado el umbral (/compact).
+    pub async fn maybe_compact(&mut self, force: bool) {
+        if !force && self.history_chars() < COMPACT_THRESHOLD_CHARS {
+            return;
+        }
+        let Some(keep_from) = messages_to_summarize(self.messages.len(), self.summarized, KEEP_RECENT_MESSAGES) else {
+            if force {
+                println!("{}", "No hay mensajes antiguos que resumir.".bright_black());
+            }
+            return;
+        };
+        let old = &self.messages[self.summarized..keep_from];
+        println!("{}", format!("🗜️  Resumiendo {} mensajes antiguos para que las respuestas sigan siendo rápidas...", old.len()).bright_black());
+        let mut text = String::new();
+        if let Some(previous) = &self.summary {
+            text.push_str(&format!("RESUMEN ANTERIOR:\n{}\n\n", previous));
+        }
+        text.push_str("MENSAJES A RESUMIR:\n");
+        for m in old {
+            let who = if m.role == "user" { "Usuario" } else { "Asistente" };
+            text.push_str(&format!("\n{}: {}\n", who, m.content.chars().take(4_000).collect::<String>()));
+        }
+        let messages = [AgentMessage::new("system", SUMMARY_PROMPT), AgentMessage::new("user", text)];
+        let started = std::time::Instant::now();
+        match self.client.chat_once(&self.model, &messages, &[], None, None).await {
+            Ok(reply) if !reply.content.trim().is_empty() => {
+                self.summary = Some(reply.content.trim().to_string());
+                self.summarized = keep_from;
+                println!("{}", format!("   ({} s) Historial resumido: {} caracteres.", started.elapsed().as_secs(), self.history_chars()).bright_black());
+                let _ = self.append_to_log("Resumen de la conversación (para el modelo)", reply.content.trim());
+            }
+            Ok(_) => println!("{}", "⚠️  El resumen salió vacío; se mantiene el historial completo.".bright_yellow()),
+            Err(e) => println!("{}", format!("⚠️  No se pudo resumir el historial ({:#}); se mantiene completo.", e).bright_yellow()),
+        }
+    }
+
+    /// Borra la conversación actual (y su resumen).
+    pub fn clear_history(&mut self) {
+        self.messages.clear();
+        self.summary = None;
+        self.summarized = 0;
     }
 
     pub fn rag_only(&self) -> bool {
@@ -196,7 +308,7 @@ impl ModelCLI {
     /// Respuesta en modo /RAG_only: se buscan fragmentos solo en los documentos de doc_input y el
     /// modelo responde únicamente con ellos. Si no se encuentra nada, no se consulta al modelo.
     async fn answer_from_documents_only(&mut self, question: String) -> Result<()> {
-        let fragments = library::hybrid_search(&self.client, &question, RAG_ONLY_FRAGMENTS, true).await;
+        let fragments = library::hybrid_search(&self.client, &question, RAG_ONLY_FRAGMENTS, library::SearchFilter::Documents).await;
         let answer = if fragments.is_empty() {
             // Sin fragmentos no hay nada en qué basarse: responder sin el modelo evita que adivine
             println!("{} {}", format!("{}:", self.model).bright_blue(), RAG_ONLY_NOT_FOUND);
@@ -216,7 +328,7 @@ impl ModelCLI {
 
             // Historial previo (preguntas y respuestas), y la pregunta actual con sus fragmentos
             let mut messages = vec![AgentMessage::new("system", RAG_ONLY_PROMPT)];
-            messages.extend(self.messages.iter().map(|m| AgentMessage::new(&m.role, &m.content)));
+            messages.extend(self.history_for_model());
             messages.push(AgentMessage::new("user", format!(
                 "FRAGMENTOS DE LOS DOCUMENTOS:\n\n{}PREGUNTA: {}", context, question
             )));
@@ -254,16 +366,20 @@ impl ModelCLI {
     /// buscar en internet y leer páginas antes de responder; las fuentes se añaden al final.
     async fn answer_with_tools(&mut self) -> Result<String> {
         let mut tools = self.chat_tools();
-        let mut request: Vec<AgentMessage> = self.messages.iter().map(|m| AgentMessage::new(&m.role, &m.content)).collect();
+        let mut request = self.history_for_model();
         let mut sources: Vec<String> = Vec::new();
         let mut rounds = 0;
+        // Las mismas instrucciones en todas las rondas: si cambia el principio del texto, Ollama
+        // no puede reutilizar lo que ya leyó y vuelve a procesar todo el historial (medido: 0,7 s
+        // frente a 75 s con 3.000 tokens de historial)
+        let mut system_prompt = chat_system_prompt(&tools, &self.active_skills);
 
         let answer = loop {
             // En la última ronda no se ofrecen herramientas, para que el modelo responda
             let offered = if rounds < MAX_CHAT_TOOL_ROUNDS { tools.clone() } else { Vec::new() };
             let mut messages = Vec::new();
-            if let Some(prompt) = chat_system_prompt(&offered, &self.active_skills) {
-                messages.push(AgentMessage::new("system", prompt));
+            if let Some(prompt) = &system_prompt {
+                messages.push(AgentMessage::new("system", prompt.clone()));
             }
             messages.extend(request.iter().cloned());
 
@@ -285,6 +401,7 @@ impl ModelCLI {
                     println!("{}", format!("ℹ️  {} no admite herramientas: responde sin buscar en internet ni en la biblioteca por su cuenta.", self.model).bright_black());
                     self.models_without_tools.insert(self.model.clone());
                     tools.clear();
+                    system_prompt = chat_system_prompt(&tools, &self.active_skills);
                     // Sin herramientas, añadir el contexto de la biblioteca al mensaje, como hace /load
                     let question = request.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone());
                     if let Some(question) = question {
@@ -825,27 +942,30 @@ impl ModelCLI {
                 if page.saved_on.is_some() {
                     println!("{}", format!("   Para descargarla de nuevo: /refresh {}", page.url).bright_black());
                 }
-                let content = page.text;
-                let max_len = MAX_LOGGED_PAGE_CHARS;
-                let trimmed_content = if content.chars().count() > max_len {
-                    format!("{}... [texto truncado]", content.chars().take(max_len).collect::<String>())
-                } else {
-                    content
-                };
-                
-                let prompt = if let Some(q) = question {
-                    format!(
+                // La página completa va al log (para reutilizarla); al modelo solo lo necesario
+                self.append_to_log("Página web (/web)", &format!("URL: {}\n\n{}",
+                    page.url, page.text.chars().take(MAX_LOGGED_PAGE_CHARS).collect::<String>()))?;
+                let total = page.text.chars().count();
+                let (prompt, note) = if let Some(q) = question {
+                    let content = self.page_content_for_question(&page.url, &page.text, q).await;
+                    (format!(
                         "He leído el siguiente contenido de la página web '{}':\n\n{}\n\nBasándote SOLO en este contenido, responde a la siguiente pregunta: {}\n\nSi la información no está en el texto, indícalo claramente.",
-                        url, trimmed_content, q
-                    )
+                        page.url, content, q
+                    ), format!("[Consulté la página {} (guardada en la biblioteca)] {}", page.url, q))
                 } else {
-                    format!(
-                        "Por favor, proporciona un resumen claro y conciso del siguiente contenido de la página web '{}':\n\n{}",
-                        url, trimmed_content
-                    )
+                    let content: String = page.text.chars().take(WEB_SUMMARY_CHARS).collect();
+                    let continues = if total > WEB_SUMMARY_CHARS {
+                        format!("\n\n[La página continúa: se muestran {} de {} caracteres.]", WEB_SUMMARY_CHARS, total)
+                    } else {
+                        String::new()
+                    };
+                    (format!(
+                        "Por favor, proporciona un resumen claro y conciso del siguiente contenido de la página web '{}':\n\n{}{}",
+                        page.url, content, continues
+                    ), format!("[Resume la página {} (guardada en la biblioteca)]", page.url))
                 };
                 
-                self.send_message(prompt).await?;
+                self.send_message_with_history(prompt, Some(note)).await?;
             }
             Err(e) => {
                 println!("{}: {}", "Error al acceder a la URL".bright_red(), e);
@@ -1178,6 +1298,7 @@ impl ModelCLI {
         println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());
         println!("{}  - Listar conversaciones", "/history".bright_cyan());
         println!("{}  - Mostrar historial actual", "/show".bright_cyan());
+        println!("{}  - Resumir ya los mensajes antiguos de la conversación", "/compact".bright_cyan());
         println!("{}  - Mostrar esta ayuda", "/help".bright_cyan());
         println!();
         println!("{}", "=== Entrada Multilínea ===".bright_green());
@@ -1193,6 +1314,8 @@ impl ModelCLI {
         println!("\n{}", "=== Estadísticas de la sesión ===".bright_yellow());
         println!("Modelo actual: {}", self.model.bright_cyan());
         println!("Mensajes: {}", self.messages.len().to_string().bright_cyan());
+        let summary = if self.summary.is_some() { format!(" (los {} primeros resumidos)", self.summarized) } else { String::new() };
+        println!("Historial que lee el modelo: {} caracteres{}", self.history_chars().to_string().bright_cyan(), summary);
         {
             let library = library::global();
             println!("Biblioteca: {} entradas, {} fragmentos", library.entries().len().to_string().bright_cyan(), library.index().chunks.len().to_string().bright_cyan());
@@ -1215,7 +1338,7 @@ impl ModelCLI {
 
         println!("{}", format!("🔎 Buscando: '{}'", query).bright_cyan());
         
-        let results = library::hybrid_search(&self.client, query, 5, false).await;
+        let results = library::hybrid_search(&self.client, query, 5, library::SearchFilter::All).await;
         if results.is_empty() {
             println!("{}", "🔍 No se encontraron resultados.".bright_yellow());
             println!("{}", "💡 Sugerencias:".bright_cyan());
@@ -1297,6 +1420,8 @@ impl ModelCLI {
         let saved = self.conversation_manager.load_conversation(name)?;
         
         self.messages = saved.messages;
+        self.summary = None;
+        self.summarized = 0;
         
         println!("{}", "✅ Conversación cargada exitosamente".bright_green());
         println!("{} {}", "📝 Modelo original:", saved.model.bright_cyan());
@@ -1449,6 +1574,13 @@ fn chat_system_prompt(offered: &[serde_json::Value], active_skills: &[String]) -
         parts.push(CHAT_WEB_PROMPT.to_string());
     }
     (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+/// Hasta qué mensaje (exclusivo) se resume: todos los no resumidos salvo los `keep` más recientes.
+/// None si no queda nada nuevo que resumir.
+fn messages_to_summarize(total: usize, summarized: usize, keep: usize) -> Option<usize> {
+    let keep_from = total.saturating_sub(keep);
+    (keep_from > summarized).then_some(keep_from)
 }
 
 /// "on"/"off" (o sí/no, 1/0) fijan el estado; vacío lo invierte. None si no se entiende.
@@ -1683,6 +1815,14 @@ mod tests {
         ["gemma4:12b", "llama3.1:8b"].iter()
             .map(|n| ModelInfo { name: n.to_string(), parameter_size: None, size_bytes: 0, is_remote: false, capabilities: vec![] })
             .collect()
+    }
+
+    #[test]
+    fn summarizes_all_but_the_recent_messages() {
+        assert_eq!(messages_to_summarize(10, 0, 6), Some(4));
+        assert_eq!(messages_to_summarize(12, 4, 6), Some(6), "continúa desde lo ya resumido");
+        assert_eq!(messages_to_summarize(6, 0, 6), None, "no resume los recientes");
+        assert_eq!(messages_to_summarize(9, 4, 6), None, "nada nuevo que resumir");
     }
 
     #[test]

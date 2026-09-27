@@ -107,6 +107,16 @@ pub struct Library {
     vectors: VectorStore,
 }
 
+/// Qué parte de la biblioteca se busca.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchFilter {
+    All,
+    /// Solo los documentos de doc_input (modo /RAG_only)
+    Documents,
+    /// Solo una entrada (p. ej. la página leída con /web)
+    Source(String),
+}
+
 /// Un resultado de búsqueda híbrida: por palabras, por significado o por ambos.
 #[derive(Debug, Clone)]
 pub struct Hit {
@@ -280,22 +290,30 @@ impl Library {
         self.entries.iter().any(|e| e.kind == EntryKind::Document && e.source == source)
     }
 
+    fn matches(&self, filter: &SearchFilter, source: &str) -> bool {
+        match filter {
+            SearchFilter::All => true,
+            SearchFilter::Documents => self.is_document(source),
+            SearchFilter::Source(only) => only == source,
+        }
+    }
+
     /// Candidatos por palabras (TF-IDF), en orden de relevancia.
-    pub fn keyword_candidates(&self, query: &str, n: usize, documents_only: bool) -> Vec<DocumentChunk> {
+    pub fn keyword_candidates(&self, query: &str, n: usize, filter: &SearchFilter) -> Vec<DocumentChunk> {
         self.index.search_quiet(query, usize::MAX).into_iter()
             .map(|(chunk, _)| chunk)
-            .filter(|chunk| !documents_only || self.is_document(&chunk.source))
+            .filter(|chunk| self.matches(filter, &chunk.source))
             .take(n)
             .collect()
     }
 
     /// Candidatos por significado: similitud coseno entre la pregunta y cada fragmento.
-    pub fn semantic_candidates(&self, model: &str, query: &[f32], n: usize, documents_only: bool) -> Vec<(DocumentChunk, f32)> {
+    pub fn semantic_candidates(&self, model: &str, query: &[f32], n: usize, filter: &SearchFilter) -> Vec<(DocumentChunk, f32)> {
         if self.vectors.model != model {
             return Vec::new();
         }
         let mut scored: Vec<(DocumentChunk, f32)> = self.index.chunks.iter()
-            .filter(|chunk| !documents_only || self.is_document(&chunk.source))
+            .filter(|chunk| self.matches(filter, &chunk.source))
             .filter_map(|chunk| self.vectors.vectors.get(&chunk_key(&chunk.text)).map(|v| (chunk.clone(), cosine(query, v))))
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -456,15 +474,15 @@ pub async fn ensure_embeddings(client: &OllamaClient, verbose: bool) -> usize {
 
 /// Búsqueda híbrida: por palabras y por significado, combinadas. Si el modelo de embeddings no
 /// está disponible, busca solo por palabras.
-pub async fn hybrid_search(client: &OllamaClient, query: &str, k: usize, documents_only: bool) -> Vec<Hit> {
+pub async fn hybrid_search(client: &OllamaClient, query: &str, k: usize, filter: SearchFilter) -> Vec<Hit> {
     let settings = embedding_settings();
-    let keyword = global().keyword_candidates(query, CANDIDATES, documents_only);
+    let keyword = global().keyword_candidates(query, CANDIDATES, &filter);
     let mut semantic = Vec::new();
     if let Some(model) = &settings.model {
         ensure_embeddings(client, true).await;
         let (_, query_prefix) = prefixes(model);
         match client.embed(model, &[format!("{}{}", query_prefix, query)]).await {
-            Ok(vectors) => semantic = global().semantic_candidates(model, &vectors[0], CANDIDATES, documents_only),
+            Ok(vectors) => semantic = global().semantic_candidates(model, &vectors[0], CANDIDATES, &filter),
             Err(e) => warn_embeddings_unavailable(model, &e),
         }
     }
@@ -477,7 +495,7 @@ pub async fn execute_search_tool(client: &OllamaClient, args: &serde_json::Value
         return ("Error: falta el argumento 'query'".to_string(), Vec::new());
     };
     println!("{}", format!("📚 Buscando en la biblioteca: {}", query).bright_cyan());
-    let hits = hybrid_search(client, query, SEARCH_RESULTS, false).await;
+    let hits = hybrid_search(client, query, SEARCH_RESULTS, SearchFilter::All).await;
     let (text, sources) = format_hits(query, &hits);
     let found = if sources.is_empty() { "sin resultados".to_string() } else { sources.join(", ") };
     println!("{}", format!("   ↳ {}", found).bright_black());
@@ -486,7 +504,7 @@ pub async fn execute_search_tool(client: &OllamaClient, args: &serde_json::Value
 
 /// Contexto de la biblioteca para añadir al mensaje en los modelos sin herramientas.
 pub async fn context_for(client: &OllamaClient, question: &str, k: usize) -> String {
-    let hits = hybrid_search(client, question, k, false).await;
+    let hits = hybrid_search(client, question, k, SearchFilter::All).await;
     if hits.is_empty() {
         return String::new();
     }
@@ -578,7 +596,7 @@ mod tests {
         let entry = reopened.get("https://docs.rs/tokio").unwrap();
         assert_eq!(entry.kind, EntryKind::Web);
         assert_eq!(reopened.text(entry).unwrap(), "Tokio es un runtime asíncrono para Rust");
-        assert_eq!(reopened.keyword_candidates("runtime asíncrono", 5, false)[0].source, "https://docs.rs/tokio");
+        assert_eq!(reopened.keyword_candidates("runtime asíncrono", 5, &SearchFilter::All)[0].source, "https://docs.rs/tokio");
         assert!(reopened.overview().contains("[web] https://docs.rs/tokio"));
 
         let mut reopened = reopened;
@@ -602,7 +620,7 @@ mod tests {
         fs::write(docs.join("imagen.png"), "no es texto").unwrap();
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!(report.added.len(), 1);
-        assert!(library.keyword_candidates("zeta", 5, false)[0].text.contains("zeta::run"));
+        assert!(library.keyword_candidates("zeta", 5, &SearchFilter::All)[0].text.contains("zeta::run"));
 
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!((report.added.len(), report.updated.len(), report.unchanged), (0, 0, 1), "sin cambios no se reprocesa");
@@ -611,7 +629,7 @@ mod tests {
         fs::write(docs.join("guia.md"), "Guía del framework Zeta versión 2: usa zeta::start").unwrap();
         let report = library.sync_documents(&docs).unwrap();
         assert_eq!(report.updated.len(), 1);
-        assert!(library.keyword_candidates("zeta", 5, false)[0].text.contains("zeta::start"));
+        assert!(library.keyword_candidates("zeta", 5, &SearchFilter::All)[0].text.contains("zeta::start"));
 
         fs::remove_file(docs.join("guia.md")).unwrap();
         let report = library.sync_documents(&docs).unwrap();
@@ -626,10 +644,13 @@ mod tests {
         let mut library = Library::open(&dir).unwrap();
         library.upsert(EntryKind::Web, "https://ejemplo.com", "web", "La garantía dura dos años según la web", "").unwrap();
         library.upsert(EntryKind::Document, "doc_input/manual.md", "manual", "La garantía del producto dura un año", "x").unwrap();
-        let results = library.keyword_candidates("garantía", 5, true);
+        let results = library.keyword_candidates("garantía", 5, &SearchFilter::Documents);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].source, "doc_input/manual.md");
         assert_eq!(library.document_count(), 1);
+        let only_web = library.keyword_candidates("garantía", 5, &SearchFilter::Source("https://ejemplo.com".into()));
+        assert_eq!(only_web.len(), 1);
+        assert_eq!(only_web[0].source, "https://ejemplo.com");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -671,9 +692,9 @@ mod tests {
 
         let reopened = Library::open(&dir).unwrap();
         assert!(reopened.missing_embeddings("modelo-a").is_empty(), "los vectores se guardan en disco");
-        let found = reopened.semantic_candidates("modelo-a", &[1.0, 0.0], 5, true);
+        let found = reopened.semantic_candidates("modelo-a", &[1.0, 0.0], 5, &SearchFilter::Documents);
         assert_eq!(found.len(), 1);
-        assert!(reopened.semantic_candidates("modelo-b", &[1.0, 0.0], 5, true).is_empty());
+        assert!(reopened.semantic_candidates("modelo-b", &[1.0, 0.0], 5, &SearchFilter::Documents).is_empty());
 
         let mut reopened = reopened;
         reopened.upsert(EntryKind::Document, "doc_input/a.md", "a", "Texto nuevo", "y").unwrap();
