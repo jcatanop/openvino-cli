@@ -139,29 +139,41 @@ pub fn print_plan(plan: &Plan, agents: &[Agent]) {
 }
 
 /// Mensaje para un agente: el proyecto completo, el plan, lo que ya hizo el equipo y su tarea.
-fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutcome]) -> String {
-    let plan_text: String = plan.tasks.iter().enumerate()
-        .map(|(i, t)| format!("{}. [{}] {}", i + 1, t.agent, t.task))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let previous = if done.is_empty() {
-        "Ninguno todavía.".to_string()
-    } else {
-        done.iter()
+fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutcome], agents: &[Agent]) -> String {
+    // Solo se muestra la tarea propia: con el plan completo a la vista, los modelos pequeños
+    // tienden a hacer también el trabajo de los demás agentes.
+    let mut briefing = format!(
+        "Formas parte de un equipo que desarrolla este proyecto (esto es solo contexto, no tu tarea):\n{}\n\n",
+        description
+    );
+    if !done.is_empty() {
+        let previous: Vec<String> = done.iter()
             .map(|o| match &o.result {
                 Ok(summary) => format!("- {}: {}", o.agent_name, summary.chars().take(MAX_SUMMARY_CHARS).collect::<String>()),
                 Err(e) => format!("- {}: NO se completó ({})", o.agent_name, e),
             })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    format!(
-        "Formas parte de un equipo que desarrolla este proyecto:\n{}\n\nPlan del equipo:\n{}\n\nTrabajo ya realizado:\n{}\n\n\
-         Antes de empezar, usa list_files y lee con read_file los archivos del equipo que tu tarea deba usar, \
-         para integrarlos tal como están en lugar de recrearlos.\n\n\
-         Tu tarea es la número {} de {}. Haz SOLO esta tarea (las demás las harán otros agentes):\n{}",
-        description, plan_text, previous, index + 1, plan.tasks.len(), plan.tasks[index].task
-    )
+            .collect();
+        briefing.push_str(&format!(
+            "Trabajo ya realizado por el equipo:\n{}\n\n\
+             Antes de empezar, lee con read_file los archivos de ese trabajo que tu tarea deba usar \
+             e intégralos tal como están, sin recrearlos.\n\n",
+            previous.join("\n")
+        ));
+    }
+    let later: Vec<&str> = plan.tasks[index + 1..].iter()
+        .map(|t| agents.iter().find(|a| a.id == t.agent).map_or(t.agent.as_str(), |a| a.name.as_str()))
+        .collect();
+    if !later.is_empty() {
+        briefing.push_str(&format!(
+            "Después de ti trabajarán: {}. No hagas su parte.\n\n",
+            later.join(", ")
+        ));
+    }
+    briefing.push_str(&format!(
+        "TU TAREA (haz solo esto y crea únicamente los archivos que pide):\n{}",
+        plan.tasks[index].task
+    ));
+    briefing
 }
 
 /// Ejecuta las tareas del plan en orden, cada una con su agente, dentro de la carpeta del proyecto.
@@ -181,7 +193,7 @@ pub async fn run_plan(
         println!("\n{}", format!("▶ Tarea {}/{} — {} ({})", i + 1, plan.tasks.len(), agent.name, model).bright_green().bold());
         println!("{}", task.task.bright_white());
 
-        let briefing = task_briefing(description, plan, i, &outcomes);
+        let briefing = task_briefing(description, plan, i, &outcomes, &config.agents);
         let result = agent.run(client, model, workspace, &briefing, approver).await;
         match &result {
             Ok(summary) => println!("{} {}", "✅".bright_green(), summary.trim()),
@@ -238,14 +250,21 @@ mod tests {
     }
 
     #[test]
-    fn briefing_includes_previous_work() {
+    fn briefing_includes_previous_work_only_after_first_task() {
         let plan = parse_plan(r#"{"carpeta": "x", "tareas": [
             {"agente": "textos", "tarea": "Escribe textos/inicio.md"},
             {"agente": "codigo", "tarea": "Crea index.html usando textos/inicio.md"}]}"#, &agents()).unwrap();
+
+        let first = task_briefing("Una landing", &plan, 0, &[], &agents());
+        assert!(!first.contains("read_file"));
+        assert!(!first.contains("index.html"), "no debe mostrar las tareas de otros agentes");
+        assert!(first.contains("Después de ti trabajarán: codigo"));
+
         let done = vec![TaskOutcome { agent_name: "textos".into(), task: plan.tasks[0].task.clone(), result: Ok("Creé textos/inicio.md".into()) }];
-        let briefing = task_briefing("Una landing", &plan, 1, &done);
-        assert!(briefing.contains("Creé textos/inicio.md"));
-        assert!(briefing.contains("número 2 de 2"));
-        assert!(briefing.ends_with("Crea index.html usando textos/inicio.md"));
+        let second = task_briefing("Una landing", &plan, 1, &done, &agents());
+        assert!(second.contains("Creé textos/inicio.md"));
+        assert!(second.contains("read_file"));
+        assert!(!second.contains("Después de ti"));
+        assert!(second.ends_with("Crea index.html usando textos/inicio.md"));
     }
 }
