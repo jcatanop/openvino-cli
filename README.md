@@ -1,0 +1,299 @@
+# ai-local-cli
+
+Cliente de terminal escrito en Rust para trabajar con modelos de IA locales a través de [Ollama](https://ollama.com). Permite chatear con cualquier modelo instalado, consultar tus propios documentos (RAG), leer páginas web y Wikipedia, y encargar tareas a **agentes** que crean y modifican archivos, coordinados por un **orquestador**.
+
+Todo se ejecuta en tu equipo: los modelos, los documentos y los archivos que generan los agentes.
+
+## Contenido
+
+- [Requisitos](#requisitos)
+- [Instalación y ejecución](#instalación-y-ejecución)
+- [Comandos](#comandos)
+- [Chat e historial](#chat-e-historial)
+- [Documentos propios (RAG)](#documentos-propios-rag)
+- [Web y Wikipedia](#web-y-wikipedia)
+- [Agentes](#agentes)
+- [Orquestador de proyectos](#orquestador-de-proyectos)
+- [Seguir trabajando en un proyecto existente](#seguir-trabajando-en-un-proyecto-existente)
+- [Configuración de agentes: agents.toml](#configuración-de-agentes-agentstoml)
+- [Elegir modelos para cada rol: /set_agents](#elegir-modelos-para-cada-rol-set_agents)
+- [Rendimiento en CPU](#rendimiento-en-cpu)
+- [Estructura del proyecto](#estructura-del-proyecto)
+- [Limitaciones conocidas](#limitaciones-conocidas)
+
+## Requisitos
+
+| Requisito | Para qué | Obligatorio |
+|---|---|---|
+| [Rust](https://rustup.rs) (edición 2021) | Compilar el programa | Sí |
+| [Ollama](https://ollama.com) corriendo en `http://localhost:11434` | Ejecutar los modelos | Sí |
+| Al menos un modelo de chat (`ollama pull llama3.1:8b`, por ejemplo) | Chatear | Sí |
+| `inkscape` | Revisión visual de SVG (`review_visual`) y prueba de visión de `/set_agents` | No |
+| `firefox` | Revisión visual de páginas HTML (`review_visual`) | No |
+| `python3` | Prueba de código de `/set_agents` | No |
+
+Los agentes necesitan modelos que admitan **herramientas** (tool calling) y la revisión visual un modelo con **visión**. `/set_agents` comprueba ambas cosas por ti.
+
+## Instalación y ejecución
+
+```bash
+ollama serve          # si Ollama no está corriendo ya como servicio
+cargo run --release
+```
+
+Al arrancar, el programa comprueba la conexión con Ollama y muestra los modelos instalados para que elijas con cuál chatear:
+
+```
+=== SELECCIÓN DE MODELO ===
+ 1. batiai/gemma4-e4b:q4  (7.5B, 5.3 GB)
+ 2. gemma4:12b  (11.9B, 7.6 GB)
+ 3. kimi-k3:cloud  (2.81T, nube)
+ 4. llama3.1:8b  (8.0B, 4.9 GB)
+ m. Ingresar nombre manualmente
+ s. Salir
+```
+
+Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo generan embeddings (como `nomic-embed-text`) no aparecen porque no sirven para chatear.
+
+## Comandos
+
+| Comando | Descripción |
+|---|---|
+| `/help` | Muestra la lista de comandos |
+| `/exit`, `/quit` | Sale del programa |
+| **Chat** | |
+| `/switch` | Cambia de modelo con el menú de selección |
+| `/switch <modelo>` | Cambia directamente al modelo indicado |
+| `/clear` | Borra el historial de la conversación actual |
+| `/show` | Muestra los mensajes de la conversación actual |
+| `/stats` | Modelo actual, número de mensajes y fragmentos de documentos cargados |
+| `/log` | Muestra dónde se guarda el log de la sesión |
+| `/save [nombre]` | Guarda la conversación (si no das nombre, lo pregunta; Enter lo genera automáticamente) |
+| `/context [nombre]` | Carga una conversación guardada para continuarla |
+| `/history` | Lista las conversaciones guardadas |
+| **Documentos (RAG)** | |
+| `/load` | Carga los documentos de `./doc_input` |
+| `/search <término>` | Busca en los documentos cargados (para depurar) |
+| `/debug` | Diagnóstico del RAG: fuentes, vocabulario y fragmentos |
+| **Web** | |
+| `/web <URL>` | Lee una página web y la resume |
+| `/web <URL> \| <pregunta>` | Lee una página web y responde la pregunta con su contenido |
+| `/wiki <término>` | Busca en Wikipedia en español |
+| **Agentes** | |
+| `/agents` | Lista los agentes configurados y si su modelo está instalado |
+| `/agent [id] <tarea>` | Encarga una tarea a un agente; sin `id`, usa el primero de `agents.toml` |
+| `/project <descripción>` | El orquestador planifica un proyecto y lo reparte entre los agentes |
+| `/set_agents` | Prueba los modelos locales y asigna el más adecuado a cada rol |
+
+Si escribes un comando que no existe (por ejemplo, con una errata), el programa lo avisa en lugar de enviarlo al modelo. Un texto que empieza por una ruta, como `/home/usuario/notas.txt`, sí se envía como mensaje.
+
+## Chat e historial
+
+- Escribe tu mensaje y pulsa Enter. La respuesta aparece a medida que el modelo la genera.
+- **Entrada multilínea:** empieza con `"""` y termina con `"""`:
+  ```
+  Tú > """ Revisa este texto:
+  ... primera línea
+  ... segunda línea """
+  ```
+- **Log de la sesión:** cada sesión se registra en `chat_logs/conversacion_<fecha>.txt`.
+- **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios.
+
+## Documentos propios (RAG)
+
+1. Copia tus documentos en la carpeta `doc_input/`. Formatos admitidos: `.pdf`, `.md`, `.txt` y `.text`.
+2. Ejecuta `/load`. Verás cuántos fragmentos se cargaron.
+3. Pregunta con normalidad. Antes de cada mensaje, el programa busca los fragmentos más relevantes y se los pasa al modelo como contexto.
+
+`/search <término>` muestra qué fragmentos encuentra una búsqueda, y `/debug` muestra qué se cargó. Son útiles cuando una pregunta no encuentra lo que esperabas.
+
+La búsqueda compara **palabras**, no significados (TF-IDF). Por eso funciona mejor si preguntas con términos que aparecen en el documento y en su mismo idioma: una pregunta en español sobre un documento en francés encontrará pocos resultados.
+
+## Web y Wikipedia
+
+- `/web https://ejemplo.com` descarga la página, extrae su texto y pide al modelo un resumen.
+- `/web https://ejemplo.com | ¿Qué dice sobre los precios?` responde la pregunta usando solo el contenido de la página.
+- `/wiki inteligencia artificial` busca el artículo en Wikipedia en español y responde con su resumen.
+
+Las páginas que generan su contenido con JavaScript no se pueden leer, porque el programa no ejecuta JavaScript.
+
+## Agentes
+
+Un agente es un **rol**: unas instrucciones, un modelo y un conjunto de herramientas. Los agentes trabajan dentro de la carpeta `./workspace` y no pueden leer ni escribir fuera de ella (se rechazan rutas absolutas, `..` y enlaces simbólicos que apunten afuera).
+
+Agentes incluidos por defecto:
+
+| id | Rol | Herramientas |
+|---|---|---|
+| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual` |
+| `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file` |
+| `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual` |
+
+Herramientas disponibles:
+
+| Herramienta | Qué hace |
+|---|---|
+| `list_files` | Lista los archivos de una carpeta del workspace |
+| `read_file` | Lee un archivo de texto |
+| `write_file` | Crea o reemplaza un archivo **(pide confirmación)** |
+| `run_command` | Ejecuta un comando de shell en el workspace, con un límite de 5 minutos **(pide confirmación)** |
+| `review_visual` | Convierte un `.svg` o `.html` en imagen y un modelo con visión la revisa; el agente recibe sus observaciones y corrige. Máximo 2 revisiones por archivo |
+
+Ejemplos:
+
+```
+/agent Crea un script de Python que cuente las palabras de un archivo y pruébalo
+/agent textos Escribe un texto de bienvenida para una app de recetas en textos/bienvenida.md
+/agent diseno Crea un icono SVG de una cuchara en diseno/cuchara.svg
+```
+
+**Confirmaciones.** Antes de escribir un archivo o ejecutar un comando, el agente muestra lo que va a hacer y pregunta:
+
+```
+⚠️  Crear 'suma.py' (4 líneas):
+    │ def sumar(a, b):
+    │ ...
+   ¿Permitir? [s]í / [n]o / [t]odo lo que queda:
+```
+
+`t` aprueba todas las acciones que quedan de esa tarea (o de todo el proyecto, en `/project`). Si respondes `n`, el agente recibe el rechazo y puede intentar otra cosa.
+
+El agente trabaja por pasos (máximo 25) y termina con un resumen de lo que hizo. El tiempo de cada paso aparece en pantalla.
+
+## Orquestador de proyectos
+
+`/project` reparte un proyecto entre los agentes:
+
+```
+/project Una página web para presentar la app de recetas "Sazón": con un logo SVG,
+un eslogan, una breve descripción y tres características. El resultado final debe
+ser un index.html que use el logo y los textos.
+```
+
+1. **Planificación.** El modelo del orquestador divide el proyecto en tareas (de 2 a 6) y asigna cada una al agente adecuado, con las rutas de los archivos que debe crear.
+2. **Confirmación.** Se muestra el plan y la carpeta del proyecto (`workspace/<nombre>`). Solo se ejecuta si respondes `s`. Si no te convence, responde `n` y reformula la descripción.
+3. **Ejecución.** Las tareas se ejecutan en orden. Cada agente recibe la descripción del proyecto, un resumen de lo que ya hicieron los agentes anteriores (y la indicación de leer sus archivos) y su propia tarea. No ve las tareas de los demás, para que no haga el trabajo de otros.
+4. **Errores.** Si una tarea falla, se pregunta si continuar con las siguientes.
+5. **Informe.** Al final se muestran las tareas completadas, el tiempo total y los archivos creados. El resultado también queda en el log de la sesión.
+
+## Seguir trabajando en un proyecto existente
+
+`/project` está pensado para **empezar** proyectos. Cada vez que lo ejecutas, el orquestador crea un plan nuevo y elige el nombre de la carpeta. Si coincide con una carpeta existente, te avisa y los agentes pueden modificar sus archivos, pero no puedes elegir la carpeta y el primer agente no recibe la indicación de revisar lo que ya hay. Por eso **no es la forma recomendada de iterar**.
+
+Para seguir trabajando en un proyecto, usa `/agent` indicando la carpeta del proyecto en la tarea. Los agentes trabajan desde la raíz de `./workspace`, así que pueden ver y modificar cualquier proyecto:
+
+```
+/agent codigo En sazon-app/index.html añade un pie de página con el correo de contacto. Lee el archivo antes de modificarlo.
+/agent textos Revisa sazon-app/textos/contenido.md y haz el eslogan más corto
+/agent diseno Mejora el logo sazon-app/assets/logo.svg: el nombre no debe superponerse al icono
+```
+
+Recomendaciones:
+
+- **Indica siempre la ruta completa** desde `workspace/` (por ejemplo `sazon-app/index.html`). Si no, el agente puede crear el archivo en la raíz del workspace.
+- **Pide que lea antes de modificar.** Las instrucciones ya lo indican, pero repetirlo ayuda a los modelos pequeños.
+- **Un cambio por tarea.** Los modelos pequeños cumplen mejor las tareas concretas que las amplias.
+- **Encadena agentes** para cambios que afectan a varios roles: primero `/agent textos ...` y luego `/agent codigo ...` para integrar el nuevo texto.
+- **Consulta el resultado** abriendo los archivos en `workspace/<proyecto>/` (por ejemplo, `index.html` en el navegador).
+
+## Configuración de agentes: agents.toml
+
+`agents.toml` define el orquestador, el revisor visual y los agentes. Los cambios se aplican sin reiniciar el programa. Si el archivo no existe, se usa la configuración incluida en el programa.
+
+```toml
+# Modelo que planifica /project
+[orchestrator]
+model = "batiai/gemma4-e4b:q4"
+think = false
+
+# Modelo con visión para review_visual
+[vision]
+model = "gemma4:12b"
+think = false
+
+[[agent]]
+id = "textos"                     # nombre para /agent textos ...
+name = "Agente de textos"         # nombre que se muestra
+description = "Redacta contenidos..."   # el orquestador lo usa para repartir tareas
+model = "batiai/gemma4-e4b:q4"    # si se omite, usa el modelo del chat
+think = false                     # false desactiva el razonamiento previo (mucho más rápido)
+tools = ["list_files", "read_file", "write_file"]
+prompt = """
+Eres un redactor profesional...
+"""
+```
+
+- **Añadir un agente:** agrega otro bloque `[[agent]]` con un `id` nuevo. El orquestador lo tendrá en cuenta automáticamente gracias a su `description`.
+- **Agente por defecto:** el primero de la lista es el que usa `/agent <tarea>` sin `id`.
+- **Reglas comunes:** las instrucciones sobre cómo usar las herramientas y el workspace se añaden automáticamente al `prompt` de cada agente.
+- **Validación:** si hay un error (una herramienta que no existe, un `id` repetido o con espacios), el programa indica cuál es. Antes de ejecutar, comprueba que los modelos estén instalados.
+
+## Elegir modelos para cada rol: /set_agents
+
+`/set_agents` evalúa tus modelos locales y te ayuda a decidir cuál usar en cada rol:
+
+1. Lista los modelos instalados y omite los que están en la nube y los que no caben en la RAM. Eliges cuáles evaluar (Enter = todos).
+2. Cada modelo pasa 6 pruebas cortas que se califican automáticamente:
+
+   | Prueba | Qué comprueba |
+   |---|---|
+   | Herramientas | Llama correctamente a `write_file` |
+   | Código | Escribe una función de Python que pasa 4 tests al ejecutarla |
+   | Textos | Sigue una instrucción precisa en español (exactamente 3 viñetas) |
+   | Diseño | Genera un SVG válido con `viewBox`, el color y el texto pedidos |
+   | Planificación | Devuelve un plan de proyecto válido en JSON |
+   | Visión | Lee un número y un color de una imagen (solo modelos con visión) |
+
+   También mide la velocidad (tokens por segundo) y el tiempo de carga. Cada modelo se descarga de la memoria al terminar sus pruebas.
+3. Para cada rol muestra los modelos ordenados (primero los que superan las pruebas del rol y, entre ellos, los más rápidos) y recomienda uno. Pulsa Enter para aceptar, un número para elegir otro o `k` para mantener el actual.
+4. Muestra los cambios y, si confirmas, actualiza solo `model` y `think` en `agents.toml`, conservando comentarios e instrucciones. La versión anterior queda en `agents.toml.bak`.
+
+Cada prueba se ejecuta una sola vez, así que los resultados sirven para descartar modelos que no pueden hacer algo, no para comparar diferencias finas de calidad.
+
+## Rendimiento en CPU
+
+Medidas en un equipo sin GPU dedicada, con 24 GB de RAM:
+
+| Modelo | Tiempo por paso (modelo ya cargado) |
+|---|---|
+| `batiai/gemma4-e4b:q4`, `think = false` | ~5 s |
+| `llama3.1:8b` | ~8 s |
+| `gemma4:12b`, `think = false` | ~12 s |
+| `gemma4:12b` con razonamiento | 2 a 6 minutos |
+
+- Los pasos que escriben archivos largos tardan más (de 20 s a 3 minutos).
+- Un `/project` de 3 tareas tarda unos 9 minutos. Cada revisión visual con `gemma4:12b` añade 1-2 minutos.
+- Desactivar el razonamiento (`think = false`) es lo que más acelera los modelos que lo tienen.
+- Si varios agentes usan el mismo modelo, no hay que cargar otro en memoria al pasar de uno a otro.
+
+## Estructura del proyecto
+
+```
+src/
+├── main.rs          # Bucle principal y despacho de comandos
+├── cli.rs           # Sesión de chat, selección de modelo y comandos de agentes
+├── ollama.rs        # Cliente de la API de Ollama (chat, herramientas, métricas)
+├── rag.rs           # Carga de documentos y búsqueda TF-IDF
+├── web_scraper.rs   # Lectura de páginas web y Wikipedia
+├── persistence.rs   # Guardado y carga de conversaciones
+├── agent.rs         # Agentes: configuración y bucle de herramientas
+├── tools.rs         # Herramientas y límites del workspace
+├── vision.rs        # review_visual: renderizado y revisión con un modelo de visión
+├── orchestrator.rs  # Planificación y ejecución de /project
+└── benchmark.rs     # Pruebas y recomendaciones de /set_agents
+agents.toml          # Configuración de agentes
+doc_input/           # Tus documentos para el RAG
+workspace/           # Archivos creados por los agentes
+chat_logs/           # Logs de cada sesión
+conversaciones/      # Conversaciones guardadas
+```
+
+Para ejecutar los tests: `cargo test`.
+
+## Limitaciones conocidas
+
+- **Proyectos existentes:** `/project` no permite elegir una carpeta existente para continuarla; usa `/agent` como se describe en [Seguir trabajando en un proyecto existente](#seguir-trabajando-en-un-proyecto-existente).
+- **Calidad con modelos pequeños:** en CPU conviene usar modelos pequeños, que a veces ignoran instrucciones o producen diseños sencillos. La revisión visual ayuda, pero no lo resuelve del todo.
+- **RAG por palabras:** la búsqueda no entiende sinónimos ni otros idiomas.
+- **Páginas con JavaScript:** `/web` no puede leerlas.
+- **Ejecución secuencial:** los agentes trabajan uno tras otro, no en paralelo.
