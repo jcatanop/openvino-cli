@@ -10,6 +10,7 @@ mod vision;
 mod benchmark;
 mod browser;
 mod chat_log;
+mod library;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -118,7 +119,7 @@ async fn main() -> Result<()> {
                 continue;
             }
             "/load" => {
-                if let Err(e) = cli.rag.load_documents() {
+                if let Err(e) = cli.load_documents() {
                     println!("{}: {}", "Error".bright_red(), e);
                 }
                 continue;

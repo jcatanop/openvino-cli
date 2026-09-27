@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use chrono::Local;
 
 use crate::ollama::{AgentMessage, OllamaClient, Message, ModelInfo};
-use crate::rag::RAGSystem;
+use crate::library;
 use crate::web_scraper::WebScraper;
 use crate::persistence::ConversationManager;
 use crate::agent::{parse_text_tool_calls, Agent, AgentsConfig, load_config, parse_config, DEFAULT_AGENTS, split_agent_task, ConsoleApprover, AGENTS_FILE};
@@ -32,7 +32,6 @@ pub struct ModelCLI {
     pub model: String,
     pub messages: Vec<Message>,
     pub log_file: PathBuf,
-    pub rag: RAGSystem,
     pub web_scraper: WebScraper,
     conversation_manager: ConversationManager,
     /// Modelos que rechazaron las herramientas en esta sesión (no se les vuelven a ofrecer)
@@ -63,15 +62,20 @@ impl ModelCLI {
 
         println!("{} {}", "📝 Historial guardado en:".bright_yellow(), log_file.display().to_string().bright_cyan());
 
-        let rag = RAGSystem::new("./doc_input");
-        println!("{} {}", "📁 Directorio de documentos:".bright_yellow(), "./doc_input".bright_cyan());
+        {
+            let library = library::global();
+            if !library.is_empty() {
+                let documents = library.entries().iter().filter(|e| e.kind == library::EntryKind::Document).count();
+                println!("{} {} documentos y {} páginas web guardadas",
+                    "📚 Biblioteca:".bright_yellow(), documents, library.entries().len() - documents);
+            }
+        }
 
         Self {
             client: OllamaClient::new(),
             model,
             messages: Vec::new(),
             log_file,
-            rag,
             web_scraper: WebScraper::new(),
             conversation_manager: ConversationManager::new(),
             models_without_tools: HashSet::new(),
@@ -85,12 +89,13 @@ impl ModelCLI {
     pub async fn send_message(&mut self, user_input: String) -> Result<()> {
         self.append_to_log("Usuario", &user_input)?;
 
-        let final_message = if self.rag.chunks.is_empty() {
+        let library_empty = library::global().is_empty();
+        let final_message = if library_empty {
             user_input.clone()
         } else {
-            println!("{}", "🔍 Buscando en tus documentos...".bright_yellow());
+            println!("{}", "🔍 Buscando en tu biblioteca...".bright_yellow());
             
-            let context = self.rag.get_relevant_context(&user_input, 5);
+            let context = library::global().index().get_relevant_context(&user_input, 5);
             
             if context.is_empty() {
                 println!("{}", "⚠️ No encontré información relevante en tus documentos".bright_yellow());
@@ -575,7 +580,10 @@ impl ModelCLI {
         println!("\n{}", "=== Estadísticas de la sesión ===".bright_yellow());
         println!("Modelo actual: {}", self.model.bright_cyan());
         println!("Mensajes: {}", self.messages.len().to_string().bright_cyan());
-        println!("Documentos: {} fragmentos", self.rag.chunks.len().to_string().bright_cyan());
+        {
+            let library = library::global();
+            println!("Biblioteca: {} entradas, {} fragmentos", library.entries().len().to_string().bright_cyan(), library.index().chunks.len().to_string().bright_cyan());
+        }
         println!("Log: {}", self.log_file.display().to_string().bright_cyan());
         println!();
     }
@@ -587,14 +595,15 @@ impl ModelCLI {
     }
 
     pub fn search_documents(&self, query: &str) {
-        if self.rag.chunks.is_empty() {
-            println!("{}", "⚠️ No hay documentos cargados. Usa /load primero.".bright_yellow());
+        let library = library::global();
+        if library.is_empty() {
+            println!("{}", "⚠️ La biblioteca está vacía. Añade documentos con /load.".bright_yellow());
             return;
         }
 
         println!("{}", format!("🔎 Buscando: '{}'", query).bright_cyan());
         
-        let results = self.rag.search(query, 5);
+        let results = library.index().search(query, 5);
         if results.is_empty() {
             println!("{}", "🔍 No se encontraron resultados.".bright_yellow());
             println!("{}", "💡 Sugerencias:".bright_cyan());
@@ -619,7 +628,28 @@ impl ModelCLI {
     }
 
     pub fn debug_rag(&self) {
-        self.rag.debug_info();
+        library::global().index().debug_info();
+    }
+
+    /// "/load": sincroniza los documentos de ./doc_input con la biblioteca.
+    pub fn load_documents(&self) -> Result<()> {
+        println!("{}", format!("📂 Revisando {}...", library::DOCS_DIR).bright_yellow());
+        let report = library::global().sync_documents(Path::new(library::DOCS_DIR))?;
+        if report.created_dir {
+            println!("{}", format!("📁 Se creó la carpeta {}.", library::DOCS_DIR).bright_yellow());
+            println!("{}", "   Copia ahí tus documentos (.pdf, .md, .txt) y vuelve a ejecutar /load.".bright_cyan());
+            return Ok(());
+        }
+        for (source, error) in &report.errors {
+            println!("{} {}: {}", "❌ Error procesando".bright_red(), source, error);
+        }
+        let library = library::global();
+        println!("{}", format!(
+            "✅ Documentos: {} nuevos, {} actualizados, {} quitados, {} sin cambios. La biblioteca tiene {} entradas ({} fragmentos).",
+            report.added.len(), report.updated.len(), report.removed.len(), report.unchanged,
+            library.entries().len(), library.index().chunks.len()
+        ).bright_green());
+        Ok(())
     }
 
     pub async fn switch_model(&mut self, new_model: String, keep_context: bool) -> Result<()> {

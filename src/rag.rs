@@ -1,8 +1,7 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
+use std::path::Path;
 use pdf_extract::extract_text;
 use regex::Regex;
 use colored::*;
@@ -23,89 +22,45 @@ pub struct DocumentChunk {
     pub page: Option<u32>,
 }
 
+/// Índice de búsqueda por palabras (TF-IDF) sobre fragmentos de texto.
+/// Los textos provienen de la biblioteca (documentos y páginas web guardadas).
 pub struct RAGSystem {
     pub chunks: Vec<DocumentChunk>,
     term_frequencies: Vec<HashMap<String, usize>>,
     document_frequencies: HashMap<String, usize>,
     total_documents: usize,
-    data_dir: PathBuf,
+}
+
+/// Extrae el texto de un documento admitido (.pdf, .md, .txt, .text).
+/// Devuelve None si la extensión no está admitida.
+pub fn extract_document_text(path: &Path) -> Option<Result<String>> {
+    let extension = path.extension()?.to_string_lossy().to_lowercase();
+    Some(match extension.as_str() {
+        "pdf" => extract_text(path).map(|t| normalize_pdf_text(&t)).map_err(anyhow::Error::from),
+        "txt" | "md" | "text" => fs::read_to_string(path).map_err(anyhow::Error::from),
+        _ => return None,
+    })
 }
 
 impl RAGSystem {
-    /// La carpeta de documentos no se crea aquí, sino al ejecutar /load si no existe.
-    pub fn new(data_dir: &str) -> Self {
-        let data_dir = PathBuf::from(data_dir);
+    pub fn new() -> Self {
         Self {
             chunks: Vec::new(),
             term_frequencies: Vec::new(),
             document_frequencies: HashMap::new(),
             total_documents: 0,
-            data_dir,
         }
     }
 
-    pub fn load_documents(&mut self) -> Result<()> {
-        if !self.data_dir.exists() {
-            fs::create_dir_all(&self.data_dir)?;
-            println!("{}", format!("📁 Se creó la carpeta {}.", self.data_dir.display()).bright_yellow());
-            println!("{}", "   Copia ahí tus documentos (.pdf, .md, .txt) y vuelve a ejecutar /load.".bright_cyan());
-            return Ok(());
+    /// Divide un texto en fragmentos y los añade al índice. Llama a `reindex` al terminar de añadir.
+    pub fn add_text(&mut self, source: &str, text: &str) {
+        for chunk in self.split_into_chunks(text) {
+            self.chunks.push(DocumentChunk { text: chunk, source: source.to_string(), page: None });
         }
-        println!("{}", "📂 Escaneando documentos...".bright_yellow());
-        
-        for entry in WalkDir::new(&self.data_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(ext) = path.extension() {
-                    let result = match ext.to_string_lossy().to_lowercase().as_str() {
-                        "pdf" => self.process_pdf(path),
-                        "txt" | "md" | "text" => self.process_text(path),
-                        _ => continue,
-                    };
-                    // Un archivo ilegible no debe impedir cargar los demás
-                    if let Err(e) = result {
-                        println!("{} {}: {}", "❌ Error procesando".bright_red(), path.display(), e);
-                    }
-                }
-            }
-        }
+    }
 
+    pub fn reindex(&mut self) {
         self.calculate_document_frequencies();
-        println!("{}", format!("✅ Documentos procesados: {} fragmentos", self.chunks.len()).bright_green());
-        Ok(())
-    }
-
-    fn process_pdf(&mut self, path: &Path) -> Result<()> {
-        println!("{} {}", "📄 Procesando PDF:".bright_cyan(), path.display());
-        let text = normalize_pdf_text(&extract_text(path)?);
-        let chunks = self.split_into_chunks(&text);
-        
-        for chunk in chunks {
-            self.chunks.push(DocumentChunk {
-                text: chunk,
-                source: path.to_string_lossy().to_string(),
-                page: None,
-            });
-        }
-        Ok(())
-    }
-
-    fn process_text(&mut self, path: &Path) -> Result<()> {
-        println!("{} {}", "📄 Procesando texto:".bright_cyan(), path.display());
-        let text = fs::read_to_string(path)?;
-        let chunks = self.split_into_chunks(&text);
-        
-        for chunk in chunks {
-            self.chunks.push(DocumentChunk {
-                text: chunk,
-                source: path.to_string_lossy().to_string(),
-                page: None,
-            });
-        }
-        Ok(())
     }
 
     fn split_into_chunks(&self, text: &str) -> Vec<String> {
@@ -179,14 +134,24 @@ impl RAGSystem {
         self.total_documents = self.chunks.len();
     }
 
+    /// Búsqueda sin mensajes en pantalla (para la herramienta search_library).
+    pub fn search_quiet(&self, query: &str, top_k: usize) -> Vec<(DocumentChunk, f64)> {
+        self.search_with_output(query, top_k, false)
+    }
+
+    /// Búsqueda que muestra los términos y las coincidencias (para /search y el diagnóstico).
     pub fn search(&self, query: &str, top_k: usize) -> Vec<(DocumentChunk, f64)> {
+        self.search_with_output(query, top_k, true)
+    }
+
+    fn search_with_output(&self, query: &str, top_k: usize, verbose: bool) -> Vec<(DocumentChunk, f64)> {
         if self.chunks.is_empty() {
             return Vec::new();
         }
 
         let query_terms = self.tokenize(query);
         
-        if !query_terms.is_empty() {
+        if verbose && !query_terms.is_empty() {
             println!("{}", format!("🔎 Términos de búsqueda: {:?}", query_terms).bright_black());
         }
         
@@ -207,7 +172,7 @@ impl RAGSystem {
                     let term_score = (*tf as f64) * idf;
                     score += term_score;
                     
-                    if term_score > 0.0 && !query_terms.is_empty() {
+                    if verbose && term_score > 0.0 {
                         println!("{}", format!("   ✅ Coincidencia exacta '{}' (tf={}, idf={:.2})", 
                             term, tf, idf).bright_black());
                     }
@@ -217,7 +182,9 @@ impl RAGSystem {
             // Búsqueda de texto parcial (backup)
             if score == 0.0 && chunk_lower.contains(&query_lower) {
                 score = 0.5; // Puntuación baja para coincidencias parciales
-                println!("{}", "   🔄 Coincidencia parcial detectada".bright_black());
+                if verbose {
+                    println!("{}", "   🔄 Coincidencia parcial detectada".bright_black());
+                }
             }
             
             // Búsqueda de términos individuales
@@ -225,7 +192,9 @@ impl RAGSystem {
                 for term in &query_terms {
                     if chunk_lower.contains(term) {
                         score += 0.3; // Puntuación muy baja para términos sueltos
-                        println!("{}", format!("   🔍 Término '{}' encontrado en texto", term).bright_black());
+                        if verbose {
+                            println!("{}", format!("   🔍 Término '{}' encontrado en texto", term).bright_black());
+                        }
                     }
                 }
             }
@@ -237,6 +206,9 @@ impl RAGSystem {
         
         scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         let results = scores.into_iter().take(top_k).collect::<Vec<_>>();
+        if !verbose {
+            return results;
+        }
         
         if !results.is_empty() {
             println!("{}", format!("📊 Encontrados {} fragmentos relevantes", results.len()).bright_green());
@@ -286,7 +258,7 @@ impl RAGSystem {
         println!("\n{}", "=== DIAGNÓSTICO RAG ===".bright_yellow());
         println!("Chunks cargados: {}", self.chunks.len().to_string().bright_cyan());
         if self.chunks.is_empty() {
-            println!("{}", "⚠️ No hay documentos cargados. Ejecuta /load primero.".bright_red());
+            println!("{}", "⚠️ La biblioteca está vacía. Añade documentos con /load o lee páginas web.".bright_red());
             return;
         }
         
@@ -349,8 +321,7 @@ mod tests {
     use super::*;
 
     fn rag_with(texts: &[&str]) -> RAGSystem {
-        let dir = std::env::temp_dir().join(format!("rag_test_{}", std::process::id()));
-        let mut rag = RAGSystem::new(dir.to_str().unwrap());
+        let mut rag = RAGSystem::new();
         for (i, t) in texts.iter().enumerate() {
             rag.chunks.push(DocumentChunk { text: t.to_string(), source: format!("doc{}", i), page: None });
         }
@@ -359,15 +330,20 @@ mod tests {
     }
 
     #[test]
-    fn creates_documents_folder_only_on_load() {
-        let dir = std::env::temp_dir().join(format!("doc_input_test_{}", std::process::id()));
+    fn extracts_supported_documents_only() {
+        let dir = std::env::temp_dir().join(format!("rag_extract_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.md"), "# Hola").unwrap();
+        fs::write(dir.join("b.png"), "x").unwrap();
+        assert_eq!(extract_document_text(&dir.join("a.md")).unwrap().unwrap(), "# Hola");
+        assert!(extract_document_text(&dir.join("b.png")).is_none());
         let _ = fs::remove_dir_all(&dir);
-        let mut rag = RAGSystem::new(dir.to_str().unwrap());
-        assert!(!dir.exists(), "no debe crearse al iniciar");
-        rag.load_documents().unwrap();
-        assert!(dir.is_dir(), "/load debe crearla");
-        assert!(rag.chunks.is_empty());
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_and_verbose_search_agree() {
+        let rag = rag_with(&["qualité audit", "qualité service"]);
+        assert_eq!(rag.search_quiet("audit", 5).len(), rag.search("audit", 5).len());
     }
 
     #[test]
@@ -401,7 +377,7 @@ mod tokenize_tests {
 
     #[test]
     fn keeps_spanish_accented_words_whole() {
-        let rag = RAGSystem::new(std::env::temp_dir().to_str().unwrap());
+        let rag = RAGSystem::new();
         assert_eq!(rag.tokenize("¿Cuál es la política de calidad?"), vec!["cuál", "política", "calidad"]);
     }
 }
