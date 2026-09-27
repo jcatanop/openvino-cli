@@ -15,6 +15,7 @@ use crate::skills;
 use crate::skill_review;
 use crate::council;
 use crate::export;
+use crate::memory;
 use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
 use crate::chat_log;
@@ -194,6 +195,7 @@ impl ModelCLI {
         }
         let assistant_response = assistant_response?;
         self.append_to_log(&self.model, &assistant_response)?;
+        self.offer_to_remember(&user_input);
 
         self.messages.push(Message {
             role: "assistant".to_string(),
@@ -537,6 +539,66 @@ impl ModelCLI {
         Ok(())
     }
 
+    /// Si el mensaje incluye algo como "recuerda que..." o "me llamo...", propone guardarlo en la memoria.
+    fn offer_to_remember(&self, user_input: &str) {
+        let Some(fact) = memory::suggest(user_input) else { return };
+        let path = Path::new(memory::MEMORY_FILE);
+        if memory::load(path).iter().any(|f| f.text.to_lowercase() == fact.to_lowercase()) {
+            return;
+        }
+        if ask_yes_no(&format!("💾 ¿Quieres que recuerde esto en próximas sesiones? «{}»", fact)) {
+            self.remember(&fact);
+        }
+    }
+
+    /// "/remember <dato>"
+    pub fn remember(&self, text: &str) {
+        match memory::add(Path::new(memory::MEMORY_FILE), text) {
+            Ok(true) => {
+                println!("{}", format!("🧠 Lo recordaré: {}", text.trim()).bright_green());
+                let _ = self.append_to_log("Memoria · nuevo dato", text.trim());
+            }
+            Ok(false) => println!("{}", "Ya lo recordaba.".bright_black()),
+            Err(e) => println!("{}: {:#}", "Error".bright_red(), e),
+        }
+    }
+
+    /// "/memory": lista lo que el modelo recuerda.
+    pub fn show_memory(&self) {
+        let facts = memory::load(Path::new(memory::MEMORY_FILE));
+        println!("\n{}", format!("=== MEMORIA ({}) ===", memory::MEMORY_FILE).bright_yellow());
+        if facts.is_empty() {
+            println!("{}", "No recuerdo nada todavía. Usa /remember <dato>, o dime \"recuerda que...\".".bright_black());
+            return;
+        }
+        for (i, fact) in facts.iter().enumerate() {
+            println!("{}. {}  {}", i + 1, fact.text, format!("({})", fact.added).bright_black());
+        }
+        println!("{}", "Borrar un dato: /forget <número> · borrar todo: /forget all".bright_black());
+    }
+
+    /// "/forget <número>" o "/forget all"
+    pub fn forget(&self, argument: &str) {
+        let path = Path::new(memory::MEMORY_FILE);
+        let argument = argument.trim();
+        if argument == "all" {
+            if ask_yes_no("¿Borrar todo lo que recuerdo?") {
+                match memory::clear(path) {
+                    Ok(n) => println!("{}", format!("🧹 Olvidé {} datos.", n).bright_green()),
+                    Err(e) => println!("{}: {:#}", "Error".bright_red(), e),
+                }
+            }
+            return;
+        }
+        match argument.parse::<usize>() {
+            Ok(number) => match memory::remove(path, number) {
+                Ok(fact) => println!("{}", format!("🧹 Olvidado: {}", fact.text).bright_green()),
+                Err(e) => println!("{}: {:#}", "Error".bright_red(), e),
+            },
+            Err(_) => println!("{}", "Uso: /forget <número> (ver /memory) o /forget all".bright_yellow()),
+        }
+    }
+
     /// "/export <archivo.md> [formato]" o "/export last [formato]": convierte a Word (por defecto),
     /// PDF, ODT o HTML. "last" exporta la última respuesta del modelo.
     pub async fn export(&self, argument: &str) -> Result<()> {
@@ -622,7 +684,7 @@ impl ModelCLI {
         let mut latest: Vec<council::Intervention> = Vec::new();
         for (member, (_, model)) in council.members.iter().zip(&members_models) {
             let header = format!("🗣️  {} · apertura ({})", member.name, model);
-            let messages = council::opening_messages(council, member, idea);
+            let messages = with_memory(council::opening_messages(council, member, idea));
             match council::speak(&self.client, model, council.think, &messages, council::member_temperature(member), &header).await {
                 Ok(text) => {
                     let intervention = council::Intervention { member: member.name.clone(), phase: "Apertura".into(), text };
@@ -657,7 +719,7 @@ impl ModelCLI {
                 let mut next: Vec<council::Intervention> = Vec::new();
                 for (member, (_, model)) in council.members.iter().zip(&members_models) {
                     let header = format!("🗣️  {} · debate ({})", member.name, model);
-                    let messages = council::debate_messages(council, member, idea, user_note.as_deref(), &latest, round);
+                    let messages = with_memory(council::debate_messages(council, member, idea, user_note.as_deref(), &latest, round));
                     match council::speak(&self.client, model, council.think, &messages, council::member_temperature(member), &header).await {
                         Ok(text) => {
                             let intervention = council::Intervention { member: member.name.clone(), phase: format!("Debate {}", round), text };
@@ -676,7 +738,7 @@ impl ModelCLI {
 
         // 4. Síntesis del moderador
         println!("\n{}", "━━━ SÍNTESIS ━━━".bright_yellow());
-        let messages = council::synthesis_messages(council, idea, user_note.as_deref(), &transcript);
+        let messages = with_memory(council::synthesis_messages(council, idea, user_note.as_deref(), &transcript));
         let report = council::speak(&self.client, &moderator_model, council.think, &messages, council::moderator_temperature(),
             &format!("🧑‍⚖️  Moderador ({})", moderator_model)).await?;
         self.append_to_log("Consejo · Moderador · Síntesis", &report)?;
@@ -1401,6 +1463,8 @@ impl ModelCLI {
         println!("{}  - Cargar conversación", "/context <nombre>".bright_cyan());
         println!("{}  - Listar conversaciones", "/history".bright_cyan());
         println!("{}  - Mostrar historial actual", "/show".bright_cyan());
+        println!("{}  - Recordar un dato en todas las sesiones", "/remember <dato>".bright_cyan());
+        println!("{}  - Ver lo que recuerdo / olvidar un dato", "/memory | /forget <número|all>".bright_cyan());
         println!("{}  - Resumir ya los mensajes antiguos de la conversación", "/compact".bright_cyan());
         println!("{}  - Exportar un Markdown a Word, PDF, ODT o HTML", "/export <archivo.md> [docx|pdf|odt|html]".bright_cyan());
         println!("{}  - Exportar la última respuesta del modelo", "/export last [docx|pdf|odt|html]".bright_cyan());
@@ -1662,6 +1726,9 @@ pub fn existing_projects() -> Vec<String> {
 fn chat_system_prompt(offered: &[serde_json::Value], active_skills: &[String]) -> Option<String> {
     let offers = |name: &str| offered.iter().any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some(name));
     let mut parts = Vec::new();
+    if let Some(memory) = memory::prompt_section(Path::new(memory::MEMORY_FILE)) {
+        parts.push(memory);
+    }
     let catalog = skills::catalog();
     for name in active_skills {
         if let Some(skill) = catalog.find_trusted(name) {
@@ -1699,6 +1766,16 @@ fn parse_toggle(argument: &str, current: bool) -> Option<bool> {
         "off" | "no" | "0" | "false" => Some(false),
         _ => None,
     }
+}
+
+/// Añade los datos de la memoria a las instrucciones (primer mensaje) de una conversación.
+fn with_memory(mut messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+    if let (Some(section), Some(first)) = (memory::prompt_section(Path::new(memory::MEMORY_FILE)), messages.first_mut()) {
+        if first.role == "system" {
+            first.content = format!("{}\n\n{}", first.content, section);
+        }
+    }
+    messages
 }
 
 fn show_councils(councils: &[council::Council]) {

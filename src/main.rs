@@ -16,6 +16,7 @@ mod skill_review;
 mod council;
 mod ocr;
 mod export;
+mod memory;
 
 use anyhow::Result;
 use std::io::{self, Write};
@@ -297,6 +298,23 @@ async fn main() -> Result<()> {
                 if let Err(e) = cli.export(cmd.trim_start_matches("/export")).await {
                     println!("{}: {:#}", "Error".bright_red(), e);
                 }
+                continue;
+            }
+            cmd if cmd == "/remember" || cmd.starts_with("/remember ") => {
+                let text = cmd.trim_start_matches("/remember").trim();
+                if text.is_empty() {
+                    println!("{}", "Uso: /remember <dato que quieres que recuerde>".bright_yellow());
+                } else {
+                    cli.remember(text);
+                }
+                continue;
+            }
+            "/memory" => {
+                cli.show_memory();
+                continue;
+            }
+            cmd if cmd == "/forget" || cmd.starts_with("/forget ") => {
+                cli.forget(cmd.trim_start_matches("/forget"));
                 continue;
             }
             "/library" => {

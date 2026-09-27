@@ -73,6 +73,9 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | `/clear` | Borra el historial de la conversación actual |
 | `/show` | Muestra los mensajes de la conversación actual |
 | `/compact` | Resume ya los mensajes antiguos para aligerar la conversación |
+| `/remember <dato>` | Recuerda un dato en todas las sesiones |
+| `/memory` | Muestra lo que el modelo recuerda |
+| `/forget <número>` / `/forget all` | Olvida un dato / todos |
 | `/export <archivo.md> [formato]` | Convierte un Markdown a Word (por defecto), PDF, ODT o HTML |
 | `/export last [formato]` | Exporta la última respuesta del modelo |
 | `/stats` | Modelo actual, número de mensajes y fragmentos de documentos cargados |
@@ -124,6 +127,7 @@ Si escribes un comando que no existe (por ejemplo, con una errata), el programa 
   - El contenido largo no se queda en el historial: tras responder, la página de `/web` o los fragmentos de la biblioteca añadidos al mensaje se sustituyen por una nota breve (la página sigue en la biblioteca y en el log).
   - Cuando el historial supera unos 24.000 caracteres, los mensajes antiguos se resumen en un párrafo con los datos importantes (nombres, cifras, fechas, decisiones) y se conservan completos los 6 más recientes. `/compact` lo hace en el momento. `/stats` muestra cuánto historial lee el modelo.
   - `/save` y el log guardan siempre la conversación completa, no el resumen.
+- **Memoria entre sesiones:** con `/remember <dato>` el modelo recuerda algo en todas las sesiones (tu nombre, tu empresa, tus preferencias...). Si escribes frases como "recuerda que...", "me llamo...", "prefiero..." o "trabajo en...", al terminar la respuesta te pregunta si quieres que lo recuerde. `/memory` muestra lo que recuerda y `/forget <número>` o `/forget all` lo borra. Los datos se guardan en `memory.json` y se usan en el chat, los agentes y el consejo (no en `/RAG_only`, que solo responde con tus documentos).
 - **Exportar a Word o PDF:** `/export <archivo.md> [docx|pdf|odt|html]` convierte un Markdown (por ejemplo, un informe del consejo o un texto de un agente) y guarda el resultado junto al original; sin formato, genera Word. `/export last [formato]` exporta la última respuesta del modelo (se guarda en `workspace/exports/`). Las rutas relativas se buscan también dentro de `workspace/`, así que basta con `/export council/informe.md pdf`. El PDF se genera con LibreOffice a partir del Word (si no está, con LaTeX).
 - **Conversaciones guardadas:** `/save` las guarda como JSON en `conversaciones/`. Además, se guarda automáticamente cada 5 intercambios. La carpeta se crea la primera vez que se guarda algo.
 
@@ -651,6 +655,7 @@ src/
 ├── browser.rs       # Firefox sin ventana (WebDriver BiDi) para páginas con JavaScript
 ├── persistence.rs   # Guardado y carga de conversaciones
 ├── chat_log.rs      # Log de la sesión (chat_logs/)
+├── memory.rs        # Memoria entre sesiones (/remember, /memory, /forget)
 ├── agent.rs         # Agentes: configuración y bucle de herramientas
 ├── tools.rs         # Herramientas y límites del workspace
 ├── vision.rs        # review_visual: renderizado y revisión con un modelo de visión

@@ -166,6 +166,10 @@ pub fn split_agent_task<'a>(agents: &'a [Agent], input: &'a str) -> (&'a Agent, 
 impl Agent {
     fn system_prompt(&self) -> String {
         let mut prompt = format!("{}\n\n{}", self.prompt.trim(), COMMON_RULES);
+        if let Some(memory) = crate::memory::prompt_section(Path::new(crate::memory::MEMORY_FILE)) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&memory);
+        }
         if self.tools.iter().any(|t| t == WEB_SEARCH_TOOL) {
             prompt.push('\n');
             prompt.push_str(WEB_RULES);
