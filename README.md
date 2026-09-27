@@ -82,7 +82,8 @@ Puedes elegir por número o escribiendo el nombre exacto. Los modelos que solo g
 | **Agentes** | |
 | `/agents` | Lista los agentes configurados y si su modelo está instalado |
 | `/agent [id] <tarea>` | Encarga una tarea a un agente; sin `id`, usa el primero de `agents.toml` |
-| `/project <descripción>` | El orquestador planifica un proyecto y lo reparte entre los agentes |
+| `/project <descripción>` | El orquestador planifica un proyecto nuevo y lo reparte entre los agentes |
+| `/project <carpeta>: <cambios>` | Aplica cambios a un proyecto existente de `./workspace` |
 | `/set_agents` | Prueba los modelos locales y asigna el más adecuado a cada rol |
 
 Si escribes un comando que no existe (por ejemplo, con una errata), el programa lo avisa en lugar de enviarlo al modelo. Un texto que empieza por una ruta, como `/home/usuario/notas.txt`, sí se envía como mensaje.
@@ -171,29 +172,41 @@ ser un index.html que use el logo y los textos.
 ```
 
 1. **Planificación.** El modelo del orquestador divide el proyecto en tareas (de 2 a 6) y asigna cada una al agente adecuado, con las rutas de los archivos que debe crear.
-2. **Confirmación.** Se muestra el plan y la carpeta del proyecto (`workspace/<nombre>`). Solo se ejecuta si respondes `s`. Si no te convence, responde `n` y reformula la descripción.
+2. **Confirmación.** Se muestra el plan y la carpeta del proyecto (`workspace/<nombre>`). Solo se ejecuta si respondes `s`. Si no te convence, responde `n` y reformula la descripción. Si la carpeta ya existe, el programa lo avisa y sugiere cómo continuar ese proyecto en lugar de crear uno nuevo.
 3. **Ejecución.** Las tareas se ejecutan en orden. Cada agente recibe la descripción del proyecto, un resumen de lo que ya hicieron los agentes anteriores (y la indicación de leer sus archivos) y su propia tarea. No ve las tareas de los demás, para que no haga el trabajo de otros.
 4. **Errores.** Si una tarea falla, se pregunta si continuar con las siguientes.
 5. **Informe.** Al final se muestran las tareas completadas, el tiempo total y los archivos creados. El resultado también queda en el log de la sesión.
 
 ## Seguir trabajando en un proyecto existente
 
-`/project` está pensado para **empezar** proyectos. Cada vez que lo ejecutas, el orquestador crea un plan nuevo y elige el nombre de la carpeta. Si coincide con una carpeta existente, te avisa y los agentes pueden modificar sus archivos, pero no puedes elegir la carpeta y el primer agente no recibe la indicación de revisar lo que ya hay. Por eso **no es la forma recomendada de iterar**.
-
-Para seguir trabajando en un proyecto, usa `/agent` indicando la carpeta del proyecto en la tarea. Los agentes trabajan desde la raíz de `./workspace`, así que pueden ver y modificar cualquier proyecto:
+Para pedir cambios sobre un proyecto que ya está en `./workspace`, pon el nombre de su carpeta seguido de `:` y los cambios:
 
 ```
-/agent codigo En sazon-app/index.html añade un pie de página con el correo de contacto. Lee el archivo antes de modificarlo.
-/agent textos Revisa sazon-app/textos/contenido.md y haz el eslogan más corto
-/agent diseno Mejora el logo sazon-app/assets/logo.svg: el nombre no debe superponerse al icono
+/project sazon-app: Añade al final de index.html un pie de página con el correo de contacto
+/project sazon-app: Mejora el logo para que el nombre no se superponga al icono y úsalo más grande en la cabecera
+```
+
+1. El programa lee los archivos de la carpeta y se los muestra al orquestador, con el inicio de cada uno.
+2. El orquestador planifica **solo las tareas necesarias para esos cambios** (puede ser una sola) y dice en cada una qué archivos existentes hay que modificar.
+3. Se muestra el plan (`=== PLAN DE CAMBIOS ===`) y, si lo confirmas, se ejecuta dentro de esa misma carpeta.
+4. Cada agente recibe la lista de archivos del proyecto y la indicación de leer los que deba modificar antes de empezar, y de conservar lo que no haya que cambiar.
+
+Cómo se interpreta lo que escribes:
+
+- Si lo que va antes de `:` es **una sola palabra**, se trata como el nombre de una carpeta. Si esa carpeta no existe, el programa lo avisa y lista los proyectos que hay.
+- Si hay espacios antes del primer `:`, es un **proyecto nuevo**. Así, `/project Una web de recetas: con logo y textos` sigue creando un proyecto nuevo.
+- `/project` sin nada más muestra cómo se usa y los proyectos que hay en `./workspace`.
+
+Para un cambio pequeño en un solo archivo, también puedes usar directamente un agente, indicando la ruta desde `workspace/`. Es más rápido porque no hay planificación:
+
+```
+/agent codigo En sazon-app/index.html cambia el color del botón por el color primario de css/styles.css
 ```
 
 Recomendaciones:
 
-- **Indica siempre la ruta completa** desde `workspace/` (por ejemplo `sazon-app/index.html`). Si no, el agente puede crear el archivo en la raíz del workspace.
-- **Pide que lea antes de modificar.** Las instrucciones ya lo indican, pero repetirlo ayuda a los modelos pequeños.
-- **Un cambio por tarea.** Los modelos pequeños cumplen mejor las tareas concretas que las amplias.
-- **Encadena agentes** para cambios que afectan a varios roles: primero `/agent textos ...` y luego `/agent codigo ...` para integrar el nuevo texto.
+- **Cambios concretos.** Los modelos pequeños cumplen mejor "añade un pie de página con el correo X" que "mejora la página".
+- **Revisa el plan antes de confirmarlo.** Si el orquestador propone rehacer archivos que no hacía falta tocar, responde `n` y concreta más los cambios.
 - **Consulta el resultado** abriendo los archivos en `workspace/<proyecto>/` (por ejemplo, `index.html` en el navegador).
 
 ## Configuración de agentes: agents.toml
@@ -292,7 +305,7 @@ Para ejecutar los tests: `cargo test`.
 
 ## Limitaciones conocidas
 
-- **Proyectos existentes:** `/project` no permite elegir una carpeta existente para continuarla; usa `/agent` como se describe en [Seguir trabajando en un proyecto existente](#seguir-trabajando-en-un-proyecto-existente).
+- **Proyectos grandes:** al continuar un proyecto, el orquestador ve solo el inicio de cada archivo (unos 12.000 caracteres en total), así que en proyectos con muchos archivos puede no ver todo el contexto.
 - **Calidad con modelos pequeños:** en CPU conviene usar modelos pequeños, que a veces ignoran instrucciones o producen diseños sencillos. La revisión visual ayuda, pero no lo resuelve del todo.
 - **RAG por palabras:** la búsqueda no entiende sinónimos ni otros idiomas.
 - **Páginas con JavaScript:** `/web` no puede leerlas.

@@ -53,26 +53,37 @@ impl Workspace {
         Ok(path)
     }
 
-    fn list_files(&self, relative: &str) -> Result<String> {
+    /// Archivos del workspace (rutas relativas, ordenadas), como máximo MAX_LISTED_FILES.
+    /// El booleano indica si la lista se truncó.
+    pub fn files(&self, relative: &str) -> Result<(Vec<String>, bool)> {
         let dir = self.resolve(relative)?;
         if !dir.is_dir() {
             bail!("'{}' no es un directorio", relative);
         }
         let mut files = Vec::new();
+        let mut truncated = false;
         let walker = WalkDir::new(&dir).into_iter().filter_entry(|e| {
             !IGNORED_DIRS.contains(&e.file_name().to_string_lossy().as_ref())
         });
         for entry in walker.filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
             if files.len() == MAX_LISTED_FILES {
-                files.push(format!("... (lista truncada a {} archivos)", MAX_LISTED_FILES));
+                truncated = true;
                 break;
             }
             files.push(entry.path().strip_prefix(&self.root)?.display().to_string());
         }
+        files.sort();
+        Ok((files, truncated))
+    }
+
+    fn list_files(&self, relative: &str) -> Result<String> {
+        let (mut files, truncated) = self.files(relative)?;
         if files.is_empty() {
             return Ok("(directorio vacío)".to_string());
         }
-        files.sort();
+        if truncated {
+            files.push(format!("... (lista truncada a {} archivos)", MAX_LISTED_FILES));
+        }
         Ok(files.join("\n"))
     }
 

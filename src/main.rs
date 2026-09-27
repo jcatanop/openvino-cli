@@ -228,7 +228,12 @@ async fn main() -> Result<()> {
                         println!("{}: {:#}", "Error".bright_red(), e);
                     }
                 } else {
-                    println!("{}", "Uso: /project <descripción del proyecto>".bright_yellow());
+                    println!("{}", "Uso: /project <descripción>           (proyecto nuevo)".bright_yellow());
+                    println!("{}", "     /project <carpeta>: <cambios>    (continuar un proyecto)".bright_yellow());
+                    let projects = cli::existing_projects();
+                    if !projects.is_empty() {
+                        println!("{}", format!("     Proyectos en ./workspace: {}", projects.join(", ")).bright_black());
+                    }
                 }
                 continue;
             }

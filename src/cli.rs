@@ -216,14 +216,36 @@ impl ModelCLI {
 
     /// "/project <descripción>": el orquestador planifica, pide confirmación y reparte
     /// las tareas entre los agentes, que trabajan en ./workspace/<carpeta del proyecto>.
-    pub async fn run_project(&mut self, description: &str) -> Result<()> {
+    /// "/project <carpeta>: <cambios>": igual, pero sobre un proyecto existente.
+    pub async fn run_project(&mut self, input: &str) -> Result<()> {
         let config = load_config(Path::new(AGENTS_FILE))?;
         let planner_model = config.orchestrator.model.clone().unwrap_or_else(|| self.model.clone());
         self.ensure_model_installed(&planner_model, "orquestador").await?;
 
-        println!("{}", format!("🧭 Planificando el proyecto con {}...", planner_model).bright_yellow());
+        let (description, existing) = match orchestrator::split_folder_prefix(input) {
+            Some((folder, changes)) => {
+                let root = Workspace::new(WORKSPACE_DIR)?;
+                let dir = root.resolve(folder)?;
+                if !dir.is_dir() {
+                    anyhow::bail!(
+                        "No existe el proyecto '{}' en {}.\n   Proyectos existentes: {}\n   \
+                         Para crear un proyecto nuevo, descríbelo sin poner '<carpeta>:' al principio.",
+                        folder, WORKSPACE_DIR, existing_projects().join(", ")
+                    );
+                }
+                let project = orchestrator::snapshot(folder, &Workspace::new(&dir)?)?;
+                println!("{}", format!("🧭 Planificando cambios en workspace/{} ({} archivos) con {}...",
+                    folder, project.files.len(), planner_model).bright_yellow());
+                (changes.to_string(), Some(project))
+            }
+            None => {
+                println!("{}", format!("🧭 Planificando el proyecto con {}...", planner_model).bright_yellow());
+                (input.to_string(), None)
+            }
+        };
+        let description = description.as_str();
         let started = std::time::Instant::now();
-        let plan = orchestrator::plan(&self.client, &config, &planner_model, config.orchestrator.think, description).await?;
+        let plan = orchestrator::plan(&self.client, &config, &planner_model, config.orchestrator.think, description, existing.as_ref()).await?;
         println!("{}", format!("   ({} s)", started.elapsed().as_secs()).bright_black());
         orchestrator::print_plan(&plan, &config.agents);
 
@@ -236,8 +258,9 @@ impl ModelCLI {
         self.ensure_vision_installed(&config, &planned).await?;
 
         let project_dir = Path::new(WORKSPACE_DIR).join(&plan.folder);
-        if project_dir.exists() {
+        if existing.is_none() && project_dir.exists() {
             println!("{}", format!("⚠️  La carpeta {} ya existe: los agentes podrán modificar su contenido.", project_dir.display()).bright_yellow());
+            println!("{}", format!("   Para continuar ese proyecto usa: /project {}: <cambios>", plan.folder).bright_black());
         }
         if !ask_yes_no("¿Ejecutar este plan?") {
             println!("{}", "Plan descartado. Puedes reformular la descripción y volver a intentarlo.".bright_yellow());
@@ -245,7 +268,7 @@ impl ModelCLI {
         }
 
         let workspace = Workspace::new(&project_dir)?;
-        self.append_to_log("Usuario (/project)", description)?;
+        self.append_to_log("Usuario (/project)", input)?;
         let started = std::time::Instant::now();
         let mut approver = ConsoleApprover::new();
         let outcomes = orchestrator::run_plan(&self.client, &config, &self.model, &workspace, description, &plan, &mut approver).await;
@@ -451,7 +474,8 @@ impl ModelCLI {
         println!("{}  - Buscar en Wikipedia", "/wiki <término>".bright_cyan());
         println!("{}  - Listar agentes de agents.toml", "/agents".bright_cyan());
         println!("{}  - Encargar una tarea a un agente en ./workspace", "/agent [id] <tarea>".bright_cyan());
-        println!("{}  - El orquestador reparte un proyecto entre los agentes", "/project <descripción>".bright_cyan());
+        println!("{}  - El orquestador reparte un proyecto nuevo entre los agentes", "/project <descripción>".bright_cyan());
+        println!("{}  - Continuar un proyecto existente de ./workspace", "/project <carpeta>: <cambios>".bright_cyan());
         println!("{}  - Probar los modelos locales y asignarlos a cada rol", "/set_agents".bright_cyan());
         println!("{}  - Cambiar de modelo", "/switch <modelo>".bright_cyan());
         println!("{}  - Guardar conversación", "/save [nombre]".bright_cyan());
@@ -662,6 +686,18 @@ fn parse_role_choice(input: &str, count: usize, has_recommended: bool) -> Option
         "k" => Some(None),
         n => n.parse::<usize>().ok().filter(|n| (1..=count).contains(n)).map(|n| Some(n - 1)),
     }
+}
+
+/// Carpetas de proyectos dentro de ./workspace.
+pub fn existing_projects() -> Vec<String> {
+    let mut projects: Vec<String> = std::fs::read_dir(WORKSPACE_DIR)
+        .map(|entries| entries.filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect())
+        .unwrap_or_default();
+    projects.sort();
+    projects
 }
 
 fn ask_yes_no(question: &str) -> bool {

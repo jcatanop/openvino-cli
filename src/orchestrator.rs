@@ -9,12 +9,16 @@ use crate::tools::{Approver, Workspace};
 
 const MAX_TASKS: usize = 8;
 const MAX_SUMMARY_CHARS: usize = 800;
+/// Al continuar un proyecto, el planificador ve el inicio de cada archivo hasta este total
+const MAX_PREVIEW_CHARS_PER_FILE: usize = 600;
+const MAX_OVERVIEW_CHARS: usize = 12_000;
 
 const PLANNER_PROMPT: &str = "Eres el director de un equipo de agentes de IA que trabajan en un proyecto de software.
 Tu trabajo es dividir el proyecto del usuario en tareas concretas y asignar cada una al agente adecuado.
 
 Reglas:
-- Crea entre 2 y 6 tareas. Asigna cada tarea a un único agente de la lista, según su especialidad.
+- Para un proyecto nuevo, crea entre 2 y 6 tareas. Para cambios en un proyecto existente, crea solo las necesarias (puede ser una).
+- Asigna cada tarea a un único agente de la lista, según su especialidad.
 - Cada tarea debe entenderse por sí sola: indica qué hacer y qué archivos crear, con rutas relativas (p. ej. textos/inicio.md, diseno/logo.svg, index.html).
 - Ordena las tareas para que lo que otras necesitan se haga antes: normalmente textos y diseño van antes que el código que los usa.
 - Cuando una tarea dependa de otra, indica en qué archivos encontrará ese trabajo previo y cómo usarlo
@@ -35,6 +39,51 @@ pub struct PlannedTask {
 pub struct Plan {
     pub folder: String,
     pub tasks: Vec<PlannedTask>,
+    /// Archivos que ya había en la carpeta si se continúa un proyecto (vacío si es nuevo)
+    pub existing_files: Vec<String>,
+}
+
+/// Estado de un proyecto existente: sus archivos y un extracto de cada uno para el planificador.
+pub struct ProjectSnapshot {
+    pub folder: String,
+    pub files: Vec<String>,
+    overview: String,
+}
+
+/// Lee los archivos de la carpeta de un proyecto existente.
+pub fn snapshot(folder: &str, workspace: &Workspace) -> Result<ProjectSnapshot> {
+    let (files, _) = workspace.files(".")?;
+    if files.is_empty() {
+        bail!("La carpeta '{}' está vacía", folder);
+    }
+    let mut overview = String::new();
+    for file in &files {
+        if overview.chars().count() >= MAX_OVERVIEW_CHARS {
+            overview.push_str(&format!("\n### {}\n(contenido omitido)\n", file));
+            continue;
+        }
+        let preview = match std::fs::read_to_string(workspace.root().join(file)) {
+            Ok(text) if text.chars().count() > MAX_PREVIEW_CHARS_PER_FILE => {
+                format!("{}\n... [continúa]", text.chars().take(MAX_PREVIEW_CHARS_PER_FILE).collect::<String>())
+            }
+            Ok(text) => text,
+            Err(_) => "(archivo binario)".to_string(),
+        };
+        overview.push_str(&format!("\n### {}\n{}\n", file, preview));
+    }
+    Ok(ProjectSnapshot { folder: folder.to_string(), files, overview })
+}
+
+/// "carpeta: cambios" → Some((carpeta, cambios)) si lo anterior a ':' es una sola palabra.
+/// Así una descripción de proyecto nuevo que contenga ':' no se confunde con una carpeta.
+pub fn split_folder_prefix(input: &str) -> Option<(&str, &str)> {
+    let (folder, changes) = input.split_once(':')?;
+    let folder = folder.trim().trim_end_matches('/');
+    let changes = changes.trim();
+    if folder.is_empty() || folder.contains(char::is_whitespace) || changes.is_empty() {
+        return None;
+    }
+    Some((folder, changes))
 }
 
 #[derive(Deserialize)]
@@ -88,7 +137,7 @@ fn parse_plan(text: &str, agents: &[Agent]) -> Result<Plan> {
         bail!("El plan asigna una tarea a un agente que no existe: '{}'", t.agent);
     }
     let folder = slugify(&raw.folder);
-    Ok(Plan { folder: if folder.is_empty() { "proyecto".to_string() } else { folder }, tasks })
+    Ok(Plan { folder: if folder.is_empty() { "proyecto".to_string() } else { folder }, tasks, existing_files: Vec::new() })
 }
 
 /// Convierte un texto en un nombre de carpeta seguro: minúsculas, sin acentos, con guiones.
@@ -115,22 +164,46 @@ fn slugify(text: &str) -> String {
 }
 
 /// Pide al modelo del orquestador que divida el proyecto en tareas para los agentes.
-pub async fn plan(client: &OllamaClient, config: &AgentsConfig, model: &str, think: Option<bool>, description: &str) -> Result<Plan> {
+/// `existing`: si se continúa un proyecto, su estado actual; el plan usará su carpeta.
+pub async fn plan(
+    client: &OllamaClient,
+    config: &AgentsConfig,
+    model: &str,
+    think: Option<bool>,
+    description: &str,
+    existing: Option<&ProjectSnapshot>,
+) -> Result<Plan> {
     let team: String = config.agents.iter()
         .map(|a| format!("- {}: {}. {}", a.id, a.name, a.description))
         .collect::<Vec<_>>()
         .join("\n");
     let messages = vec![
         AgentMessage::new("system", PLANNER_PROMPT),
-        AgentMessage::new("user", format!("Agentes disponibles:\n{}\n\nProyecto:\n{}", team, description)),
+        AgentMessage::new("user", match existing {
+            None => format!("Agentes disponibles:\n{}\n\nProyecto:\n{}", team, description),
+            Some(project) => format!(
+                "Agentes disponibles:\n{}\n\nEl proyecto YA EXISTE en la carpeta '{}'. Archivos actuales (inicio de cada uno):\n{}\n\n\
+                 Cambios que pide el usuario:\n{}\n\n\
+                 Crea solo las tareas necesarias para estos cambios. Si un solo agente puede hacer todo el cambio, \
+                 crea UNA única tarea. No crees archivos nuevos si basta con modificar los existentes. \
+                 En cada tarea indica qué archivos existentes debe leer y modificar, con las rutas tal como aparecen arriba.",
+                team, project.folder, project.overview, description
+            ),
+        }),
     ];
     let schema = plan_schema(&config.agents);
     let reply = client.chat_once(model, &messages, &[], think, Some(&schema)).await?;
-    parse_plan(&reply.content, &config.agents)
+    let mut plan = parse_plan(&reply.content, &config.agents)?;
+    if let Some(project) = existing {
+        plan.folder = project.folder.clone();
+        plan.existing_files = project.files.clone();
+    }
+    Ok(plan)
 }
 
 pub fn print_plan(plan: &Plan, agents: &[Agent]) {
-    println!("\n{}", format!("=== PLAN DEL PROYECTO (carpeta: workspace/{}) ===", plan.folder).bright_yellow());
+    let title = if plan.existing_files.is_empty() { "PLAN DEL PROYECTO" } else { "PLAN DE CAMBIOS" };
+    println!("\n{}", format!("=== {} (carpeta: workspace/{}) ===", title, plan.folder).bright_yellow());
     for (i, task) in plan.tasks.iter().enumerate() {
         let name = agents.iter().find(|a| a.id == task.agent).map_or(task.agent.as_str(), |a| a.name.as_str());
         println!("{} {}", format!("{}. [{}]", i + 1, name).bright_cyan(), task.task);
@@ -142,10 +215,21 @@ pub fn print_plan(plan: &Plan, agents: &[Agent]) {
 fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutcome], agents: &[Agent]) -> String {
     // Solo se muestra la tarea propia: con el plan completo a la vista, los modelos pequeños
     // tienden a hacer también el trabajo de los demás agentes.
-    let mut briefing = format!(
-        "Formas parte de un equipo que desarrolla este proyecto (esto es solo contexto, no tu tarea):\n{}\n\n",
-        description
-    );
+    let mut briefing = if plan.existing_files.is_empty() {
+        format!(
+            "Formas parte de un equipo que desarrolla este proyecto (esto es solo contexto, no tu tarea):\n{}\n\n",
+            description
+        )
+    } else {
+        format!(
+            "Formas parte de un equipo que está modificando un proyecto existente. Cambios pedidos \
+             (esto es solo contexto, no tu tarea):\n{}\n\nArchivos que ya tenía el proyecto:\n{}\n\n\
+             Antes de empezar, lee con read_file los archivos que tu tarea deba modificar o usar, \
+             y modifícalos conservando lo que no haya que cambiar, en lugar de recrearlos desde cero.\n\n",
+            description,
+            plan.existing_files.join("\n")
+        )
+    };
     if !done.is_empty() {
         let previous: Vec<String> = done.iter()
             .map(|o| match &o.result {
@@ -240,6 +324,44 @@ mod tests {
         assert!(parse_plan(r#"{"carpeta": "x", "tareas": [{"agente": "musica", "tarea": "t"}]}"#, &agents()).is_err());
         assert!(parse_plan(r#"{"carpeta": "x", "tareas": []}"#, &agents()).is_err());
         assert!(parse_plan("no es json", &agents()).is_err());
+    }
+
+    #[test]
+    fn splits_folder_prefix_only_for_single_words() {
+        assert_eq!(split_folder_prefix("sazon-app: cambia el eslogan"), Some(("sazon-app", "cambia el eslogan")));
+        assert_eq!(split_folder_prefix(" sazon-app/ :  añade un pie "), Some(("sazon-app", "añade un pie")));
+        assert_eq!(split_folder_prefix("Una web de recetas: con logo y textos"), None);
+        assert_eq!(split_folder_prefix("Una web de recetas con logo"), None);
+        assert_eq!(split_folder_prefix("sazon-app:"), None);
+    }
+
+    #[test]
+    fn snapshot_lists_files_with_previews() {
+        let dir = std::env::temp_dir().join(format!("orch_snapshot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = Workspace::new(&dir).unwrap();
+        std::fs::create_dir_all(ws.root().join("textos")).unwrap();
+        std::fs::write(ws.root().join("index.html"), "<h1>Hola</h1>").unwrap();
+        std::fs::write(ws.root().join("textos/largo.md"), "x".repeat(2000)).unwrap();
+        let project = snapshot("demo", &ws).unwrap();
+        assert_eq!(project.files, vec!["index.html", "textos/largo.md"]);
+        assert!(project.overview.contains("### index.html\n<h1>Hola</h1>"));
+        assert!(project.overview.contains("[continúa]"));
+        assert!(project.overview.chars().count() < 1000);
+
+        let empty = Workspace::new(dir.join("vacio")).unwrap();
+        assert!(snapshot("vacio", &empty).is_err());
+    }
+
+    #[test]
+    fn briefing_for_existing_project_asks_to_modify_files() {
+        let mut plan = parse_plan(r#"{"carpeta": "x", "tareas": [{"agente": "codigo", "tarea": "Añade un pie a index.html"}]}"#, &agents()).unwrap();
+        plan.existing_files = vec!["index.html".into(), "css/styles.css".into()];
+        let briefing = task_briefing("Añadir un pie de página", &plan, 0, &[], &agents());
+        assert!(briefing.contains("proyecto existente"));
+        assert!(briefing.contains("index.html\ncss/styles.css"));
+        assert!(briefing.contains("read_file"));
+        assert!(briefing.ends_with("Añade un pie a index.html"));
     }
 
     #[test]
