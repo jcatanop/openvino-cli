@@ -176,15 +176,35 @@ impl WebScraper {
         Err(anyhow::anyhow!("No se encontraron resultados en Wikipedia"))
     }
 
-    /// Busca en DuckDuckGo (versión HTML, sin clave de API) y devuelve los primeros resultados.
-    /// Respeta una pausa mínima entre búsquedas y, si DuckDuckGo pide la verificación
-    /// anti-bots, deja de consultarlo durante un tiempo en lugar de insistir.
-    pub async fn search_web(&self, query: &str, max_results: usize) -> Result<Vec<SearchResult>> {
+    /// Busca en internet y devuelve los resultados junto con el buscador usado.
+    /// Usa DuckDuckGo; solo si DuckDuckGo bloquea las búsquedas (verificación anti-bots) y hay
+    /// una clave en BRAVE_API_KEY, recurre a la API de Brave Search.
+    pub async fn search_web(&self, query: &str, max_results: usize) -> Result<(Vec<SearchResult>, &'static str)> {
+        let blocked = match self.search_duckduckgo(query, max_results).await {
+            Err(e) => match e.downcast::<SearchBlocked>() {
+                Ok(blocked) => blocked,
+                Err(other) => return Err(other),
+            },
+            Ok(results) => return Ok((results, "DuckDuckGo")),
+        };
+        match brave_api_key() {
+            Some(key) => {
+                println!("{}", "   DuckDuckGo está bloqueando las búsquedas: se usa Brave Search.".bright_black());
+                Ok((self.search_brave(query, max_results, &key).await?, "Brave Search"))
+            }
+            None => Err(blocked.into()),
+        }
+    }
+
+    /// Busca en DuckDuckGo (versión HTML, sin clave de API). Respeta una pausa mínima entre
+    /// búsquedas y, si DuckDuckGo pide la verificación anti-bots, deja de consultarlo durante
+    /// un tiempo en lugar de insistir (devuelve el error `SearchBlocked`).
+    async fn search_duckduckgo(&self, query: &str, max_results: usize) -> Result<Vec<SearchResult>> {
         let wait = {
             let mut state = search_state().lock().unwrap();
             let now = Instant::now();
             if let Some(until) = state.blocked_until.filter(|until| *until > now) {
-                return Err(anyhow::anyhow!("{} (quedan {} s)", THROTTLED_MESSAGE, (until - now).as_secs()));
+                return Err(SearchBlocked { remaining_secs: Some((until - now).as_secs()) }.into());
             }
             // Reservar el turno de esta búsqueda para que las siguientes esperen tras ella
             let slot = state.last_search.map_or(now, |last| (last + MIN_SEARCH_INTERVAL).max(now));
@@ -198,18 +218,52 @@ impl WebScraper {
         let response = self.client
             .get("https://html.duckduckgo.com/html/")
             .query(&[("q", query)])
+            .timeout(SEARCH_TIMEOUT)
             .send()
             .await?;
         let status = response.status();
         let html = response.text().await?;
         if is_duckduckgo_challenge(status.as_u16(), &html) {
             search_state().lock().unwrap().blocked_until = Some(Instant::now() + THROTTLE_PAUSE);
-            return Err(anyhow::anyhow!("{}", THROTTLED_MESSAGE));
+            return Err(SearchBlocked { remaining_secs: None }.into());
         }
         if !status.is_success() {
             return Err(anyhow::anyhow!("DuckDuckGo respondió {}", status));
         }
         let results = parse_duckduckgo_results(&html, max_results);
+        if results.is_empty() {
+            return Err(anyhow::anyhow!("La búsqueda no encontró resultados; prueba con otros términos"));
+        }
+        Ok(results)
+    }
+
+    /// Busca con la API de Brave Search (requiere clave). Respeta una pausa mínima entre consultas.
+    async fn search_brave(&self, query: &str, max_results: usize, api_key: &str) -> Result<Vec<SearchResult>> {
+        let wait = {
+            let mut state = search_state().lock().unwrap();
+            let now = Instant::now();
+            let slot = state.last_brave_search.map_or(now, |last| (last + MIN_BRAVE_INTERVAL).max(now));
+            state.last_brave_search = Some(slot);
+            slot - now
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+
+        let response = self.client
+            .get("https://api.search.brave.com/res/v1/web/search")
+            .query(&[("q", query), ("count", &max_results.to_string())])
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("X-Subscription-Token", api_key)
+            .timeout(SEARCH_TIMEOUT)
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("{}", brave_error_message(status.as_u16(), &body)));
+        }
+        let results = parse_brave_results(&body, max_results)?;
         if results.is_empty() {
             return Err(anyhow::anyhow!("La búsqueda no encontró resultados; prueba con otros términos"));
         }
@@ -221,12 +275,83 @@ impl WebScraper {
 const MIN_SEARCH_INTERVAL: Duration = Duration::from_secs(3);
 /// Tiempo sin buscar después de que DuckDuckGo pida la verificación anti-bots
 const THROTTLE_PAUSE: Duration = Duration::from_secs(120);
-const THROTTLED_MESSAGE: &str = "DuckDuckGo está limitando las búsquedas (verificación anti-bots por demasiadas consultas seguidas); la búsqueda web se pausa unos minutos";
+/// Pausa mínima entre consultas a Brave Search (su plan gratuito admite pocas por segundo)
+const MIN_BRAVE_INTERVAL: Duration = Duration::from_millis(1100);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Variable de entorno con la clave de la API de Brave Search (opcional)
+pub const BRAVE_API_KEY_VAR: &str = "BRAVE_API_KEY";
+
+/// DuckDuckGo está bloqueando las búsquedas y no hay alternativa disponible.
+#[derive(Debug)]
+struct SearchBlocked {
+    remaining_secs: Option<u64>,
+}
+
+impl std::fmt::Display for SearchBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DuckDuckGo está limitando las búsquedas (verificación anti-bots por demasiadas consultas seguidas); \
+                   la búsqueda web se pausa unos minutos")?;
+        if let Some(secs) = self.remaining_secs {
+            write!(f, " (quedan {} s)", secs)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SearchBlocked {}
 
 #[derive(Default)]
 struct SearchState {
     last_search: Option<Instant>,
     blocked_until: Option<Instant>,
+    last_brave_search: Option<Instant>,
+}
+
+fn brave_api_key() -> Option<String> {
+    std::env::var(BRAVE_API_KEY_VAR).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+}
+
+/// Extrae los resultados de la respuesta JSON de Brave Search (web.results).
+fn parse_brave_results(body: &str, max_results: usize) -> Result<Vec<SearchResult>> {
+    let json: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| anyhow::anyhow!("Brave Search devolvió una respuesta no válida"))?;
+    let results = json.pointer("/web/results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    Ok(results.iter()
+        .filter_map(|r| Some(SearchResult {
+            title: strip_html(r.get("title")?.as_str()?),
+            url: r.get("url")?.as_str()?.to_string(),
+            snippet: r.get("description").and_then(|d| d.as_str()).map(strip_html).unwrap_or_default(),
+        }))
+        .take(max_results)
+        .collect())
+}
+
+/// Mensaje comprensible para los errores de Brave Search ({"error": {"detail": ...}}).
+fn brave_error_message(status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(body).ok()
+        .and_then(|v| v.pointer("/error/detail").and_then(|d| d.as_str()).map(String::from))
+        .unwrap_or_default();
+    match status {
+        401 | 403 | 422 => format!("Brave Search rechazó la clave de {} ({}). Revisa que sea correcta.", BRAVE_API_KEY_VAR, detail),
+        429 => "Brave Search: se alcanzó el límite de consultas de tu plan; espera o revisa tu cuota.".to_string(),
+        _ => format!("Brave Search respondió {} {}", status, detail),
+    }
+}
+
+/// Quita etiquetas HTML (Brave marca los términos con <strong>) y decodifica entidades comunes.
+fn strip_html(text: &str) -> String {
+    let mut plain = String::new();
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => plain.push(c),
+            _ => {}
+        }
+    }
+    plain.replace("&amp;", "&").replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'")
+        .replace("&lt;", "<").replace("&gt;", ">")
 }
 
 /// Estado compartido por todas las búsquedas del programa (chat y agentes).
@@ -265,8 +390,8 @@ pub async fn execute_web_tool(scraper: &WebScraper, name: &str, args: &serde_jso
             Some(query) => {
                 println!("{}", format!("🔎 Buscando en internet: {}", query).bright_cyan());
                 scraper.search_web(query, MAX_SEARCH_RESULTS).await
-                    .map(|results| format_search_results(query, &results))
-                    .map_err(|e| if e.to_string().starts_with(THROTTLED_MESSAGE) {
+                    .map(|(results, engine)| format_search_results(query, engine, &results))
+                    .map_err(|e| if e.is::<SearchBlocked>() {
                         // Indicar al modelo qué hacer en lugar de reintentar la búsqueda
                         anyhow::anyhow!("{}. No vuelvas a llamar a web_search ahora. Si conoces la URL de la documentación \
                             oficial, léela con read_webpage; si no, responde con lo que sabes e indica que no pudiste verificarlo en internet.", e)
@@ -288,8 +413,8 @@ pub async fn execute_web_tool(scraper: &WebScraper, name: &str, args: &serde_jso
     result.unwrap_or_else(|e| format!("Error: {:#}", e))
 }
 
-fn format_search_results(query: &str, results: &[SearchResult]) -> String {
-    let mut text = format!("Resultados de la búsqueda '{}':\n", query);
+fn format_search_results(query: &str, engine: &str, results: &[SearchResult]) -> String {
+    let mut text = format!("Resultados de la búsqueda '{}' ({}):\n", query, engine);
     for (i, r) in results.iter().enumerate() {
         text.push_str(&format!("\n{}. {}\n   {}\n", i + 1, r.title, r.url));
         if !r.snippet.is_empty() {
@@ -413,11 +538,48 @@ mod tests {
 
     #[tokio::test]
     async fn stops_searching_while_throttled() {
+        if brave_api_key().is_some() {
+            // Con clave de Brave, la búsqueda recurriría a Brave en lugar de fallar
+            return;
+        }
         search_state().lock().unwrap().blocked_until = Some(Instant::now() + Duration::from_secs(60));
         let output = execute_web_tool(&WebScraper::new(), WEB_SEARCH_TOOL, &serde_json::json!({ "query": "tokio" })).await;
         search_state().lock().unwrap().blocked_until = None;
         assert!(output.starts_with("Error: DuckDuckGo está limitando"), "{}", output);
         assert!(output.contains("No vuelvas a llamar a web_search"));
+    }
+
+    #[test]
+    fn parses_brave_results() {
+        let body = r#"{"type":"search","web":{"results":[
+            {"title":"select in <strong>tokio</strong>","url":"https://docs.rs/tokio/latest/tokio/macro.select.html","description":"Waits on multiple concurrent branches &amp; returns"},
+            {"title":"Sin URL"},
+            {"title":"Tokio tutorial","url":"https://tokio.rs/tokio/tutorial/select"}]}}"#;
+        let results = parse_brave_results(body, 5).unwrap();
+        assert_eq!(results, vec![
+            SearchResult {
+                title: "select in tokio".into(),
+                url: "https://docs.rs/tokio/latest/tokio/macro.select.html".into(),
+                snippet: "Waits on multiple concurrent branches & returns".into(),
+            },
+            SearchResult { title: "Tokio tutorial".into(), url: "https://tokio.rs/tokio/tutorial/select".into(), snippet: String::new() },
+        ]);
+        assert!(parse_brave_results(r#"{"type":"search"}"#, 5).unwrap().is_empty());
+        assert!(parse_brave_results("no es json", 5).is_err());
+    }
+
+    #[test]
+    fn explains_brave_errors() {
+        let invalid = r#"{"error":{"code":"SUBSCRIPTION_TOKEN_INVALID","detail":"The provided subscription token is invalid.","status":422},"type":"ErrorResponse"}"#;
+        let message = brave_error_message(422, invalid);
+        assert!(message.contains("BRAVE_API_KEY") && message.contains("token is invalid"), "{}", message);
+        assert!(brave_error_message(429, "").contains("límite"));
+    }
+
+    #[test]
+    fn blocked_error_mentions_remaining_time() {
+        assert!(SearchBlocked { remaining_secs: Some(42) }.to_string().ends_with("(quedan 42 s)"));
+        assert!(!SearchBlocked { remaining_secs: None }.to_string().contains("quedan"));
     }
 
     #[test]
@@ -434,7 +596,7 @@ mod tests {
     #[test]
     fn formats_results_and_truncates_pages() {
         let results = parse_duckduckgo_results(SAMPLE, 5);
-        let text = format_search_results("tokio select", &results);
+        let text = format_search_results("tokio select", "DuckDuckGo", &results);
         assert!(text.contains("1. select in tokio - Rust - Docs.rs\n   https://docs.rs/tokio/latest/tokio/macro.select.html\n   Waits on"));
         assert!(text.contains("2. Select | Tokio"));
         let long = "a".repeat(MAX_PAGE_CHARS + 10);

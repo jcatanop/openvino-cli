@@ -150,8 +150,46 @@ Fuentes consultadas:
 - **Privacidad:** las búsquedas y las páginas leídas salen de tu equipo hacia internet. Para desactivarlo en el chat, pon `web_tools = false` en la sección `[chat]` de `agents.toml`; en los agentes, quita `web_search` y `read_webpage` de su lista `tools`.
 - **Seguridad:** `read_webpage` solo lee páginas públicas: rechaza `localhost` y direcciones de la red local.
 - **Modelos sin herramientas:** si el modelo del chat no admite herramientas, el programa lo detecta y responde sin buscar.
-- **Límites de DuckDuckGo:** DuckDuckGo no ofrece una API oficial y aplica una verificación anti-bots si detecta muchas búsquedas seguidas. El programa espera al menos 3 segundos entre búsquedas y, si aparece la verificación, deja de buscar durante 2 minutos y se lo indica al modelo, que responde con lo que sabe y avisa de que no pudo verificarlo. El bloqueo de DuckDuckGo puede durar más que esos 2 minutos.
+- **Límites de DuckDuckGo:** DuckDuckGo no ofrece una API oficial y aplica una verificación anti-bots si detecta muchas búsquedas seguidas. El programa espera al menos 3 segundos entre búsquedas y, si aparece la verificación, deja de consultar DuckDuckGo durante 2 minutos. En ese caso recurre a Brave Search si lo has configurado (ver abajo); si no, se lo indica al modelo, que responde con lo que sabe y avisa de que no pudo verificarlo. El bloqueo de DuckDuckGo puede durar más que esos 2 minutos.
 - **Historial:** en el chat, el contenido de las páginas leídas no se guarda en el historial; solo la respuesta del modelo y la lista de fuentes.
+
+### Brave Search como alternativa (opcional)
+
+Si DuckDuckGo bloquea las búsquedas, el programa puede usar la [API de Brave Search](https://brave.com/search/api/). **Solo se usa cuando DuckDuckGo bloquea**; el resto del tiempo se sigue buscando en DuckDuckGo.
+
+```
+🔎 Buscando en internet: latest version of tokio rust crate
+   DuckDuckGo está bloqueando las búsquedas: se usa Brave Search.
+```
+
+**Plan:** el plan *Search* cuesta 5 USD por cada 1.000 búsquedas e incluye 5 USD de crédito gratuito cada mes (unas 1.000 búsquedas). Al registrarte se pide una tarjeta de crédito como medida contra el fraude. Como este programa solo usa Brave cuando DuckDuckGo bloquea, el consumo suele ser bajo, pero puedes revisarlo en el panel de Brave. Consulta las condiciones actuales en su página, porque pueden cambiar.
+
+**Cómo obtener la clave (token de acceso):**
+
+1. Entra en el [panel de la API de Brave Search](https://api-dashboard.search.brave.com) y regístrate con tu correo y una contraseña.
+2. Confirma tu correo con el enlace que te envían e inicia sesión.
+3. En la sección **Plans**, elige el plan **Search** e introduce los datos de la tarjeta.
+4. En la sección **API Keys**, pulsa **Add API Key**, ponle un nombre (por ejemplo, `ai-local-cli`) y copia la clave.
+
+**Cómo configurarla:** el programa lee la clave de la variable de entorno `BRAVE_API_KEY`. No la pongas en `agents.toml` ni en ningún archivo del proyecto: está en git y la clave podría acabar publicada.
+
+```bash
+# Añadirla a tu configuración de bash para que esté siempre disponible
+echo 'export BRAVE_API_KEY="tu-clave-aquí"' >> ~/.bashrc
+source ~/.bashrc
+
+# O solo para una ejecución
+BRAVE_API_KEY="tu-clave-aquí" cargo run --release
+```
+
+Para comprobar que la clave funciona, sin pasar por el programa:
+
+```bash
+curl -s -H "Accept: application/json" -H "X-Subscription-Token: $BRAVE_API_KEY" \
+  "https://api.search.brave.com/res/v1/web/search?q=tokio&count=1" | head -c 300
+```
+
+Si responde con resultados (`"web":{"results":[...`), está lista. Si responde `SUBSCRIPTION_TOKEN_INVALID`, revisa que la copiaste completa. Cuando la clave no es válida o se agota el crédito, el programa lo indica en pantalla.
 
 ## Agentes
 
@@ -351,5 +389,5 @@ Para ejecutar los tests: `cargo test`.
 - **Calidad con modelos pequeños:** en CPU conviene usar modelos pequeños, que a veces ignoran instrucciones o producen diseños sencillos. La revisión visual ayuda, pero no lo resuelve del todo.
 - **RAG por palabras:** la búsqueda no entiende sinónimos ni otros idiomas.
 - **Páginas con JavaScript:** se leen con Firefox si está instalado; sin Firefox, esas páginas devuelven poco o ningún texto. Las páginas que requieren iniciar sesión o resolver un captcha no se pueden leer.
-- **Búsqueda web:** depende de que DuckDuckGo no bloquee las consultas; con muchas búsquedas seguidas puede bloquearlas durante un rato.
+- **Búsqueda web:** depende de que DuckDuckGo no bloquee las consultas; con muchas búsquedas seguidas puede bloquearlas durante un rato. Configurar Brave Search como alternativa evita quedarse sin búsqueda.
 - **Ejecución secuencial:** los agentes trabajan uno tras otro, no en paralelo.
