@@ -381,7 +381,7 @@ mod tests {
     fn default_agents_file_is_valid() {
         let config = parse_config(DEFAULT_AGENTS).unwrap();
         let ids: Vec<_> = config.agents.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["codigo", "textos", "diseno", "datos"]);
+        assert_eq!(ids, vec!["codigo", "textos", "diseno", "datos", "tests", "fixer"]);
         assert!(config.orchestrator.model.is_some());
         assert!(config.agents.iter().all(|a| !a.description.is_empty()));
         assert!(config.chat.web_tools);

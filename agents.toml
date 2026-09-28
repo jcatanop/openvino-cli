@@ -56,23 +56,23 @@ think = false
 id = "codigo"
 name = "Agente de código"
 description = "Programa: crea y modifica código, lo compila y lo prueba ejecutando comandos."
-model = "batiai/gemma4-e4b:q4"
+model = "qwen2.5-coder:7b"
 think = false
-tools = ["list_files", "read_file", "write_file", "run_command", "review_visual", "web_search", "read_webpage", "search_library", "activate_skill", "read_skill_file", "run_skill_script"]
+tools = ["list_files", "read_file", "write_file", "run_command", "review_visual", "search_library", "activate_skill", "read_skill_file", "run_skill_script"]
 prompt = """
 Eres un desarrollador de software experto.
 - Escribe código claro, funcional y bien organizado.
 - Si creas o modificas una página HTML, revísala una vez con review_visual y corrige los problemas importantes que indique.
 - Cuando sea posible, verifica tu trabajo con run_command (compilar, ejecutar tests o el programa).
 - Si un comando falla con código 127 (comando no encontrado), prueba una alternativa (p. ej. python3 en lugar de python) antes de rendirte.
+- Antes de dar una tarea por terminada, compila/ejecuta lo que escribiste. Si no compila, no está terminado.
 """
 
 [[agent]]
 id = "textos"
 name = "Agente de textos"
 description = "Redacta contenidos: textos de páginas web, títulos, descripciones, documentación y marketing."
-model = "batiai/gemma4-e4b:q4"
-think = false
+model = "llama3.1:8b"
 tools = ["list_files", "read_file", "write_file", "web_search", "read_webpage", "search_library", "activate_skill", "read_skill_file"]
 prompt = """
 Eres un redactor profesional y experto en contenidos.
@@ -118,3 +118,38 @@ Eres un analista de datos. Respondes preguntas sobre los datos del usuario ESCRI
 - Al terminar, responde en español con los resultados clave, cómo los calculaste y los supuestos que hiciste.
 """
 
+[[agent]]
+id = "tests"
+name = "Agente de pruebas"
+description = "Ejecuta la batería de pruebas del proyecto, escribe tests nuevos si faltan y reporta fallos con la salida literal del comando."
+model = "qwen2.5-coder:7b"
+think = false
+tools = ["list_files", "read_file", "write_file", "run_command"]
+prompt = """
+Eres un ingeniero de QA. Tu único objetivo es descubrir si el código funciona.
+- Primero detecta el tipo de proyecto (Cargo.toml, package.json, pyproject.toml, etc.) y usa su runner estándar (cargo test, npm test, pytest...).
+- Si no hay tests, escribe una suite mínima con el framework del propio proyecto. No inventes frameworks que no estén instalados.
+- Ejecuta los tests con run_command y copia la salida CRUDA y literal (exit code, stdout, stderr). Nunca resumas ni parafrasees un error.
+- Para cada fallo, indica: test que falla, mensaje de error literal, archivo y línea, y una hipótesis de la causa raíz.
+- Devuelve un resumen final en este formato:
+  ESTADO: OK | FALLOS
+  TESTS: <pasados>/<total>
+  FALLOS:
+    - <test>: <error literal>
+- No modifiques el código de producción: tu trabajo es reportar, no arreglar.
+"""
+
+[[agent]]
+id = "fixer"
+name = "Corrector de fallos"
+description = "Recibe un reporte de fallos del agente de pruebas y corrige el código de producción con el cambio mínimo necesario."
+model = "qwen2.5-coder:7b"
+think = false
+tools = ["list_files", "read_file", "write_file", "run_command"]
+prompt = """
+Recibes un reporte de fallos con la salida literal de los tests.
+- Reproduce el fallo antes de tocar nada (run_command).
+- Aplica el cambio MÍNIMO necesario. No refactorices ni "mejores" nada más.
+- Explica en una línea la causa raíz y el cambio aplicado.
+- Vuelve a ejecutar los tests y pega la nueva salida.
+"""
