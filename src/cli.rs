@@ -1454,8 +1454,15 @@ impl ModelCLI {
         let outcomes = orchestrator::run_plan(&self.client, &config, &self.model, &workspace, description, &plan, &mut approver, Some(&self.log_file)).await;
 
         // Bucle pruebas → corrección → pruebas antes de dar el proyecto por terminado
+        // Las tareas que fallaron se le indican a la verificación, para que el corrector las complete
+        let unfinished: Vec<String> = outcomes.iter().filter(|o| o.result.is_err()).map(|o| format!("- {}", o.task)).collect();
+        let verify_description = if unfinished.is_empty() {
+            description.to_string()
+        } else {
+            format!("{}\n\nTAREAS QUE NO SE COMPLETARON (el proyecto no estará terminado hasta que se hagan):\n{}", description, unfinished.join("\n"))
+        };
         let verification = if config.verification.enabled {
-            Some(verify::verify_project(&self.client, &config, &self.model, &workspace, description, &mut approver, Some(&self.log_file)).await?)
+            Some(verify::verify_project(&self.client, &config, &self.model, &workspace, &verify_description, &mut approver, Some(&self.log_file)).await?)
         } else {
             None
         };
@@ -1472,6 +1479,9 @@ impl ModelCLI {
         if let Some(outcome) = &verification {
             let checks = if outcome.checks.is_empty() { String::new() } else { format!(" ({})", outcome.checks.join(", ")) };
             let status = match outcome.status {
+                verify::VerificationStatus::Passed if !unfinished.is_empty() =>
+                    format!("⚠️  Las comprobaciones pasan{}, pero {} tarea(s) no se completaron: el proyecto puede estar incompleto",
+                        checks, unfinished.len()).bright_yellow().bold().to_string(),
                 verify::VerificationStatus::Passed =>
                     format!("✅ VERIFICADO en {} ciclo(s){}", outcome.cycles, checks).bright_green().bold().to_string(),
                 verify::VerificationStatus::Failed =>

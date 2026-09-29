@@ -694,7 +694,7 @@ Que los agentes terminen sus tareas no significa que el resultado funcione. Por 
    | `go.mod` | `go build ./...`, `go test ./...` |
    | Web estática (HTML sin `package.json`) | que existan todos los archivos locales enlazados con `src` y `href` |
 
-   Un runner que termina bien sin haber ejecutado **ningún test** (`running 0 tests`, `[no test files]`, `Ran 0 tests`) cuenta como fallo: compilar no demuestra que el programa haga lo pedido.
+   Un runner que termina bien sin haber ejecutado **ningún test** (`running 0 tests`, `[no test files]`, `Ran 0 tests`) cuenta como fallo: compilar no demuestra que el programa haga lo pedido. También fallan los tests con aserciones de plantilla que pasan siempre (`assert_eq!(1, 1)`, `assert!(true)`, `expect(true).toBe(true)`, `assert True`...).
 
    Si hay código sin el archivo que define el proyecto (`.jsx`/`.tsx`/`.ts` sin `package.json`, `.rs` sin `Cargo.toml`, `.go` sin `go.mod`), la comprobación falla con "falta package.json" y una explicación de lo que hay que crear, para que el corrector lo haga. Por la misma razón, el planificador pide que la primera tarea de código de un proyecto nuevo cree esa estructura escribiendo sus archivos, no con generadores como `create-react-app`.
 
@@ -715,6 +715,7 @@ El resultado aparece en el informe del proyecto:
 ```
 
 - **Si sigue fallando** al agotar los ciclos, el informe dice **"NO PASÓ la verificación: el proyecto no está terminado"**, muestra el último error y sugiere cómo seguir (`/project <carpeta>: <el error>`).
+- **Si alguna tarea falló**, la verificación recibe la lista de tareas sin completar, y el informe no dice "VERIFICADO" aunque las comprobaciones pasen: avisa de que el proyecto puede estar incompleto.
 - **Sin nada que comprobar** (por ejemplo, un proyecto solo de textos), el informe dice "SIN VERIFICAR".
 - Las comprobaciones piden confirmación una vez (con `t` quedan aprobadas junto con el resto del proyecto). `npm install` descarga dependencias de internet.
 - También se verifica al continuar un proyecto (`/project <carpeta>: <cambios>`).

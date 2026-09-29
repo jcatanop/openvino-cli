@@ -71,6 +71,41 @@ fn has_files(root: &Path, predicate: impl Fn(&Path) -> bool) -> bool {
         .any(|e| e.file_type().is_file() && predicate(e.path()))
 }
 
+/// Aserciones que siempre pasan (assert_eq!(1, 1), assert!(true), expect(true).toBe(true)...): son
+/// plantillas que no prueban nada. Devuelve "archivo: aserción" de cada una.
+pub fn trivial_assertions(root: &Path) -> Vec<String> {
+    let always_true = Regex::new(r"assert!\(\s*true\s*\)|assertTrue\(\s*True\s*\)|\bassert\s+True\b|expect\(\s*true\s*\)\.toBe(Truthy)?\(\s*(true)?\s*\)").unwrap();
+    let equal_pair = Regex::new(r"(?:assert_eq!|assertEqual|assert\.(?:strictEqual|equal|deepEqual)|assert_equal)\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*\)|expect\(\s*([^()]+?)\s*\)\.to(?:Be|Equal)\(\s*([^()]+?)\s*\)|\bassert\s+(\S+)\s*==\s*(\S+)\s*$").unwrap();
+    let literal = Regex::new(r#"^(-?\d+(\.\d+)?|true|false|True|False|"[^"]*"|'[^']*')$"#).unwrap();
+    let code_extensions = ["rs", "js", "jsx", "ts", "tsx", "mjs", "cjs", "py", "go"];
+    let mut found = Vec::new();
+    for entry in WalkDir::new(root).max_depth(5).into_iter().filter_entry(|e| !skipped(e)).filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !entry.file_type().is_file() || !path.extension().is_some_and(|e| code_extensions.contains(&e.to_string_lossy().as_ref())) {
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_string();
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        if !is_test_path(&relative) && !text.contains("#[test]") {
+            continue;
+        }
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let trivial = always_true.is_match(trimmed) || equal_pair.captures(trimmed).is_some_and(|c| {
+                let pair = [(1, 2), (3, 4), (5, 6)].iter().find_map(|&(a, b)| Some((c.get(a)?.as_str(), c.get(b)?.as_str())));
+                pair.is_some_and(|(a, b)| a == b && literal.is_match(a))
+            });
+            if trivial {
+                found.push(format!("{}: {}", relative, trimmed));
+            }
+        }
+    }
+    found
+}
+
+const TRIVIAL_TESTS_MESSAGE: &str = "\nHay tests que no comprueban nada: son plantillas que pasan siempre. Cada test debe llamar al \
+código del proyecto y comprobar su resultado (p. ej. sincronizar dos carpetas temporales y comprobar los archivos que quedan).";
+
 /// Código fuente sin el archivo que define el proyecto: no se puede instalar, compilar ni probar.
 fn missing_manifests(root: &Path) -> Vec<Check> {
     let with_extension = |extensions: &'static [&'static str]| move |p: &Path| {
@@ -241,11 +276,24 @@ pub async fn run_checks(workspace: &Workspace, checks: &[Check]) -> Vec<CheckRes
                     Ok((code, output)) => {
                         // Un runner sin ningún test termina bien, pero no demuestra que el programa funcione
                         let no_tests = code == Some(0) && ran_no_tests(&output);
+                        // Tests que pasan porque no prueban nada tampoco demuestran que el programa funcione
+                        let trivial = if code == Some(0) && !no_tests && check.name.starts_with("Tests") {
+                            trivial_assertions(workspace.root())
+                        } else {
+                            Vec::new()
+                        };
+                        let note = if no_tests {
+                            NO_TESTS_MESSAGE.to_string()
+                        } else if !trivial.is_empty() {
+                            format!("{}\n{}", TRIVIAL_TESTS_MESSAGE, trivial.join("\n"))
+                        } else {
+                            String::new()
+                        };
                         CheckResult {
                             name: check.name.clone(),
-                            passed: code == Some(0) && !no_tests,
+                            passed: code == Some(0) && !no_tests && trivial.is_empty(),
                             output: format!("$ {}\n(código de salida: {})\n{}{}", command, code.map_or("desconocido".into(), |c| c.to_string()),
-                                            output, if no_tests { NO_TESTS_MESSAGE } else { "" }),
+                                            output, note),
                         }
                     }
                     Err(e) => CheckResult { name: check.name.clone(), passed: false, output: format!("$ {}\n{:#}", command, e) },
@@ -563,6 +611,27 @@ mod tests {
         let checks = [Check { name: "Tests".into(), kind: CheckKind::Command("echo 'test result: ok. 0 passed; 0 failed; 0 ignored'".into()) }];
         let results = run_checks(&ws, &checks).await;
         assert!(!results[0].passed && results[0].output.contains("ningún test"));
+    }
+
+    #[test]
+    fn finds_placeholder_assertions() {
+        let dir = project("trivial", &[
+            ("tests/sync_tests.rs", "#[test]\nfn t() {\n    assert_eq!(1, 1); // siempre pasa\n    assert!(true);\n}"),
+            ("src/lib.rs", "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() { assert_eq!(super::f(), 1); assert_eq!(x, x); }\n}"),
+            ("test/app.test.js", "expect(true).toBe(true);\nexpect(total([1])).toBe(1);\nassert.strictEqual('a', 'a');"),
+            ("test_app.py", "def test_a():\n    assert True\n    assert suma(1, 1) == 2\n    self.assertEqual(3, 3)"),
+            ("src/main.rs", "fn main() { assert_eq!(1, 1); }"),
+        ]);
+        let mut found = trivial_assertions(&dir);
+        found.sort();
+        assert_eq!(found, vec![
+            "test/app.test.js: assert.strictEqual('a', 'a');",
+            "test/app.test.js: expect(true).toBe(true);",
+            "test_app.py: assert True",
+            "test_app.py: self.assertEqual(3, 3)",
+            "tests/sync_tests.rs: assert!(true);",
+            "tests/sync_tests.rs: assert_eq!(1, 1); // siempre pasa",
+        ]);
     }
 
     #[test]
