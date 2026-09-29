@@ -173,10 +173,18 @@ pub async fn plan(
     description: &str,
     existing: Option<&ProjectSnapshot>,
 ) -> Result<Plan> {
-    let team: String = config.agents.iter()
+    // Los agentes de verificación (pruebas y corrección) actúan al final, no reciben tareas
+    let agents: Vec<Agent> = config.agents.iter().filter(|a| !config.verification.is_verification_agent(&a.id)).cloned().collect();
+    let team: String = agents.iter()
         .map(|a| format!("- {}: {}. {}", a.id, a.name, a.description))
         .collect::<Vec<_>>()
         .join("\n");
+    let team = if config.verification.enabled {
+        format!("{}\n\nAl terminar, el sistema verificará automáticamente el proyecto (instalación, compilación y tests) \
+                 y corregirá los fallos: no crees tareas solo para probar.", team)
+    } else {
+        team
+    };
     let messages = vec![
         AgentMessage::new("system", PLANNER_PROMPT),
         AgentMessage::new("user", match existing {
@@ -191,9 +199,9 @@ pub async fn plan(
             ),
         }),
     ];
-    let schema = plan_schema(&config.agents);
+    let schema = plan_schema(&agents);
     let reply = client.chat_once(model, &messages, &[], think, Some(&schema)).await?;
-    let mut plan = parse_plan(&reply.content, &config.agents)?;
+    let mut plan = parse_plan(&reply.content, &agents)?;
     if let Some(project) = existing {
         plan.folder = project.folder.clone();
         plan.existing_files = project.files.clone();

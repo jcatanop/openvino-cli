@@ -20,6 +20,7 @@ use crate::data;
 use crate::audio;
 use crate::web_scraper::{execute_web_tool, is_web_tool, normalize_url, read_page, MAX_LOGGED_PAGE_CHARS};
 use crate::orchestrator;
+use crate::verify;
 use crate::chat_log;
 use crate::benchmark;
 
@@ -1400,6 +1401,15 @@ impl ModelCLI {
         }
         let planned: Vec<Agent> = config.agents.iter().filter(|a| plan.tasks.iter().any(|t| t.agent == a.id)).cloned().collect();
         self.ensure_vision_installed(&config, &planned).await?;
+        // Los modelos de la verificación también se comprueban antes de empezar
+        if config.verification.enabled {
+            for id in [&config.verification.tests_agent, &config.verification.fixer_agent] {
+                if let Some(agent) = config.agents.iter().find(|a| &a.id == id) {
+                    let model = agent.model.clone().unwrap_or_else(|| self.model.clone());
+                    self.ensure_model_installed(&model, &agent.name).await?;
+                }
+            }
+        }
 
         let project_dir = Path::new(WORKSPACE_DIR).join(&plan.folder);
         if existing.is_none() && project_dir.exists() {
@@ -1417,6 +1427,13 @@ impl ModelCLI {
         let mut approver = ConsoleApprover::new();
         let outcomes = orchestrator::run_plan(&self.client, &config, &self.model, &workspace, description, &plan, &mut approver, Some(&self.log_file)).await;
 
+        // Bucle pruebas → corrección → pruebas antes de dar el proyecto por terminado
+        let verification = if config.verification.enabled {
+            Some(verify::verify_project(&self.client, &config, &self.model, &workspace, description, &mut approver, Some(&self.log_file)).await?)
+        } else {
+            None
+        };
+
         let completed = outcomes.iter().filter(|o| o.result.is_ok()).count();
         println!("\n{}", "=== RESULTADO DEL PROYECTO ===".bright_yellow());
         println!("Tareas completadas: {}/{}  ({} s)", completed, plan.tasks.len(), started.elapsed().as_secs());
@@ -1425,6 +1442,27 @@ impl ModelCLI {
             let status = if outcome.result.is_ok() { "✅" } else { "❌" };
             println!("{} [{}] {}", status, outcome.agent_name.bright_cyan(), outcome.task);
             report.push_str(&format!("{} [{}] {}\n", status, outcome.agent_name, outcome.task));
+        }
+        if let Some(outcome) = &verification {
+            let checks = if outcome.checks.is_empty() { String::new() } else { format!(" ({})", outcome.checks.join(", ")) };
+            let status = match outcome.status {
+                verify::VerificationStatus::Passed =>
+                    format!("✅ VERIFICADO en {} ciclo(s){}", outcome.cycles, checks).bright_green().bold().to_string(),
+                verify::VerificationStatus::Failed =>
+                    format!("❌ NO PASÓ la verificación tras {} ciclo(s){}: el proyecto no está terminado", outcome.cycles, checks).bright_red().bold().to_string(),
+                verify::VerificationStatus::Unverifiable =>
+                    "⚠️  SIN VERIFICAR: no se encontró nada que comprobar (ni build ni tests)".bright_yellow().bold().to_string(),
+                verify::VerificationStatus::Skipped =>
+                    "⚠️  SIN VERIFICAR: no se permitió ejecutar las comprobaciones".bright_yellow().bold().to_string(),
+            };
+            println!("\n{}", status);
+            report.push_str(&format!("\nVerificación: {:?} en {} ciclo(s){}\n", outcome.status, outcome.cycles, checks));
+            if let (verify::VerificationStatus::Failed, Some(failure)) = (&outcome.status, &outcome.last_failure) {
+                let tail: String = failure.chars().rev().take(1_500).collect::<Vec<_>>().into_iter().rev().collect();
+                println!("{}\n{}", "Último error:".bright_red(), tail.bright_black());
+                println!("{}", format!("   Para seguir corrigiéndolo: /project {}: <describe el error o pega la salida>", plan.folder).bright_black());
+                report.push_str(&format!("Último error:\n{}\n", failure));
+            }
         }
         let files = workspace.execute("list_files", &serde_json::json!({}), &mut approver).await;
         println!("\n{} {}\n{}", "📁 Archivos en".bright_yellow(), workspace.root().display(), files.bright_white());

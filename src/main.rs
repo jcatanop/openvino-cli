@@ -19,6 +19,7 @@ mod export;
 mod memory;
 mod data;
 mod audio;
+mod verify;
 
 use anyhow::Result;
 use std::io::{self, Write};

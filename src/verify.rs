@@ -1,0 +1,480 @@
+//! Verificación de proyectos de /project: bucle pruebas → corrección → pruebas.
+//!
+//! La decisión de si el proyecto funciona la toma el PROGRAMA con el código de salida de las
+//! comprobaciones estándar del tipo de proyecto (build, tests...), no el texto de un agente: un
+//! modelo pequeño puede escribir "todo OK" sin haber compilado nada. El agente de pruebas escribe
+//! y ejecuta tests, y su reporte también cuenta si declara fallos.
+
+use anyhow::Result;
+use colored::*;
+use regex::Regex;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use walkdir::WalkDir;
+
+use crate::agent::AgentsConfig;
+use crate::ollama::OllamaClient;
+use crate::tools::{Approver, Workspace};
+
+/// npm install o una compilación pueden tardar bastante más que un comando normal
+const CHECK_TIMEOUT: Duration = Duration::from_secs(900);
+/// Final de la salida de cada comprobación que se conserva (donde aparecen los errores)
+const CHECK_OUTPUT_CHARS: usize = 6_000;
+const SKIPPED_DIRS: [&str; 8] = ["node_modules", "target", ".venv", "venv", "dist", "build", ".git", "__pycache__"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheckKind {
+    /// Comando de shell; pasa si termina con código 0
+    Command(String),
+    /// Web estática: todos los archivos locales referenciados con src/href deben existir
+    StaticLinks,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub name: String,
+    pub kind: CheckKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    pub name: String,
+    pub passed: bool,
+    pub output: String,
+}
+
+fn skipped(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() > 0 && entry.file_type().is_dir()
+        && SKIPPED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+}
+
+/// Carpeta (relativa a la raíz) del manifiesto más cercano a la raíz, hasta 2 niveles de profundidad.
+fn find_manifest(root: &Path, name: &str) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = WalkDir::new(root).max_depth(3).into_iter().filter_entry(|e| !skipped(e))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.file_name() == name)
+        .filter_map(|e| e.path().parent().and_then(|p| p.strip_prefix(root).ok()).map(Path::to_path_buf))
+        .collect();
+    found.sort_by_key(|p| p.components().count());
+    found.into_iter().next()
+}
+
+/// "cd <carpeta> && <comando>" si el manifiesto no está en la raíz.
+fn in_dir(dir: &Path, command: &str) -> String {
+    if dir.as_os_str().is_empty() { command.to_string() } else { format!("cd '{}' && {}", dir.display(), command) }
+}
+
+fn has_files(root: &Path, predicate: impl Fn(&Path) -> bool) -> bool {
+    WalkDir::new(root).max_depth(4).into_iter().filter_entry(|e| !skipped(e)).filter_map(|e| e.ok())
+        .any(|e| e.file_type().is_file() && predicate(e.path()))
+}
+
+/// Comprobaciones estándar según el tipo de proyecto.
+pub fn detect_checks(root: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let command = |name: &str, cmd: String| Check { name: name.to_string(), kind: CheckKind::Command(cmd) };
+
+    if let Some(dir) = find_manifest(root, "package.json") {
+        let scripts = std::fs::read_to_string(root.join(&dir).join("package.json")).ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("scripts").cloned())
+            .unwrap_or_default();
+        let script = |name: &str| scripts.get(name).and_then(|s| s.as_str()).map(String::from);
+        let manifest = std::fs::read_to_string(root.join(&dir).join("package.json")).ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
+        let has_dependencies = ["dependencies", "devDependencies"].iter()
+            .any(|k| manifest.get(k).and_then(|d| d.as_object()).is_some_and(|d| !d.is_empty()));
+        if has_dependencies && !root.join(&dir).join("node_modules").exists() {
+            checks.push(command("Instalar dependencias (npm)", in_dir(&dir, "npm install --no-audit --no-fund")));
+        }
+        if script("build").is_some() {
+            checks.push(command("Compilar (npm run build)", in_dir(&dir, "npm run build")));
+        }
+        if script("test").is_some_and(|t| !t.contains("no test specified")) {
+            // CI=true: jest y vitest ejecutan una vez en lugar de quedarse vigilando cambios
+            checks.push(command("Tests (npm test)", in_dir(&dir, "CI=true npm test")));
+        }
+    }
+    if let Some(dir) = find_manifest(root, "Cargo.toml") {
+        checks.push(command("Compilar (cargo build)", in_dir(&dir, "cargo build --quiet")));
+        checks.push(command("Tests (cargo test)", in_dir(&dir, "cargo test --quiet")));
+    }
+    if let Some(dir) = find_manifest(root, "go.mod") {
+        checks.push(command("Compilar (go build)", in_dir(&dir, "go build ./...")));
+        checks.push(command("Tests (go test)", in_dir(&dir, "go test ./...")));
+    }
+    let is_python = |p: &Path| p.extension().is_some_and(|e| e == "py");
+    if has_files(root, is_python) {
+        checks.push(command("Sintaxis de Python", "python3 -m compileall -q -x '(node_modules|\\.venv|venv)' .".to_string()));
+        let has_tests = has_files(root, |p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            is_python(p) && (name.starts_with("test_") || name.ends_with("_test.py"))
+        });
+        if has_tests {
+            checks.push(command("Tests de Python", "python3 -m pytest -q".to_string()));
+        }
+    }
+    let is_html = |p: &Path| p.extension().is_some_and(|e| e == "html" || e == "htm");
+    if has_files(root, is_html) && find_manifest(root, "package.json").is_none() {
+        checks.push(Check { name: "Archivos enlazados en el HTML".into(), kind: CheckKind::StaticLinks });
+    }
+    checks
+}
+
+/// Referencias locales (src/href) de los HTML que apuntan a archivos que no existen.
+pub fn missing_static_references(root: &Path) -> Vec<String> {
+    let attribute = Regex::new(r#"(?i)\b(?:src|href)\s*=\s*["']([^"'#?]+)"#).unwrap();
+    let mut problems = Vec::new();
+    for entry in WalkDir::new(root).max_depth(4).into_iter().filter_entry(|e| !skipped(e)).filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !entry.file_type().is_file() || !path.extension().is_some_and(|e| e == "html" || e == "htm") {
+            continue;
+        }
+        let Ok(html) = std::fs::read_to_string(path) else { continue };
+        let base = path.parent().unwrap_or(root);
+        for capture in attribute.captures_iter(&html) {
+            let reference = capture[1].trim();
+            let external = ["http:", "https:", "//", "mailto:", "tel:", "data:", "javascript:"].iter()
+                .any(|p| reference.to_lowercase().starts_with(p));
+            if reference.is_empty() || external {
+                continue;
+            }
+            let target = match reference.strip_prefix('/') {
+                Some(from_root) => root.join(from_root),
+                None => base.join(reference),
+            };
+            if !target.exists() {
+                let page = path.strip_prefix(root).unwrap_or(path).display();
+                problems.push(format!("{} referencia '{}', que no existe", page, reference));
+            }
+        }
+    }
+    problems
+}
+
+/// Ejecuta las comprobaciones en la carpeta del proyecto.
+pub async fn run_checks(workspace: &Workspace, checks: &[Check]) -> Vec<CheckResult> {
+    let mut results = Vec::new();
+    for check in checks {
+        let started = Instant::now();
+        let result = match &check.kind {
+            CheckKind::StaticLinks => {
+                let problems = missing_static_references(workspace.root());
+                CheckResult { name: check.name.clone(), passed: problems.is_empty(), output: problems.join("\n") }
+            }
+            CheckKind::Command(command) => {
+                let mut command = command.clone();
+                // Sin pytest instalado, los tests se ejecutan con unittest (biblioteca estándar)
+                if command.starts_with("python3 -m pytest")
+                    && !workspace.run_check("python3 -c 'import pytest'", CHECK_TIMEOUT, 100).await.is_ok_and(|(code, _)| code == Some(0)) {
+                    command = "python3 -m unittest discover -q".to_string();
+                }
+                println!("{}", format!("   $ {}", command).bright_black());
+                match workspace.run_check(&command, CHECK_TIMEOUT, CHECK_OUTPUT_CHARS).await {
+                    Ok((code, output)) => CheckResult {
+                        name: check.name.clone(),
+                        passed: code == Some(0),
+                        output: format!("$ {}\n(código de salida: {})\n{}", command, code.map_or("desconocido".into(), |c| c.to_string()), output),
+                    },
+                    Err(e) => CheckResult { name: check.name.clone(), passed: false, output: format!("$ {}\n{:#}", command, e) },
+                }
+            }
+        };
+        let icon = if result.passed { "✅" } else { "❌" };
+        println!("{}", format!("   {} {} ({} s)", icon, result.name, started.elapsed().as_secs()).bright_white());
+        let failed_install = !result.passed && result.name.starts_with("Instalar");
+        results.push(result);
+        // Sin dependencias no tiene sentido compilar ni probar
+        if failed_install {
+            break;
+        }
+    }
+    results
+}
+
+/// Rutas que el agente de pruebas puede escribir: solo archivos de tests. Así no "arregla" el
+/// código de producción (en una prueba real lo hizo y lo rompió); eso es trabajo del corrector.
+pub fn is_test_path(path: &str) -> bool {
+    let path = path.trim().trim_start_matches("./").to_lowercase();
+    let in_test_dir = path.split('/').any(|part| matches!(part, "test" | "tests" | "__tests__" | "spec" | "specs"));
+    let file = path.rsplit('/').next().unwrap_or("");
+    let test_name = file.starts_with("test_") || file.contains(".test.") || file.contains(".spec.")
+        || file.contains("_test.") || file.starts_with("test.");
+    in_test_dir || test_name
+}
+
+pub const TESTS_ONLY_MESSAGE: &str = "El agente de pruebas solo puede escribir archivos de tests (test/, tests/, __tests__/, \
+*.test.*, *.spec.*, test_*.py, *_test.*). No modifiques el código de producción: reporta el fallo y el corrector lo arreglará";
+
+/// Estado declarado por el agente de pruebas ("ESTADO: OK" o "ESTADO: FALLOS").
+pub fn reported_status(report: &str) -> Option<bool> {
+    let line = Regex::new(r"(?im)^\W*ESTADO\W*:\W*(OK|FALLOS)").unwrap();
+    line.captures(report).map(|c| c[1].eq_ignore_ascii_case("OK"))
+}
+
+/// Resumen de las comprobaciones que fallaron, con su salida literal, para el agente corrector.
+pub fn failure_digest(results: &[CheckResult]) -> String {
+    results.iter().filter(|r| !r.passed)
+        .map(|r| format!("### {}\n{}", r.name, r.output.trim()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerificationStatus {
+    /// Pasó todas las comprobaciones
+    Passed,
+    /// Sigue fallando tras agotar los ciclos
+    Failed,
+    /// No se encontró nada que comprobar (ni comprobaciones ni reporte del agente de pruebas)
+    Unverifiable,
+    /// El usuario no permitió ejecutar las comprobaciones
+    Skipped,
+}
+
+pub struct VerificationOutcome {
+    pub status: VerificationStatus,
+    pub cycles: usize,
+    pub checks: Vec<String>,
+    pub last_failure: Option<String>,
+}
+
+fn verification_briefing(description: &str, files: &str, checks: &[Check], cycle: usize, last_fix: Option<&str>) -> String {
+    let planned: Vec<String> = checks.iter().map(|c| match &c.kind {
+        CheckKind::Command(cmd) => format!("- {}: {}", c.name, cmd),
+        CheckKind::StaticLinks => format!("- {}", c.name),
+    }).collect();
+    let checks_text = if planned.is_empty() { "(no se detectó ningún tipo de proyecto conocido)".to_string() } else { planned.join("\n") };
+    let focus = match last_fix {
+        None => "Comprueba si el proyecto funciona. Si no tiene tests, escribe una suite mínima con el framework que el \
+                 propio proyecto ya usa (o con la biblioteca estándar) y ejecútala.".to_string(),
+        Some(fix) => format!("El corrector acaba de aplicar estos cambios:\n{}\n\nVuelve a ejecutar las pruebas y reporta el \
+                              resultado; escribe tests nuevos solo si faltan.", fix),
+    };
+    format!(
+        "Proyecto que se acaba de desarrollar (verificación, ciclo {}):\n{}\n\nArchivos del proyecto:\n{}\n\n\
+         El programa ejecutará además estas comprobaciones y decidirá con su código de salida:\n{}\n\n{}",
+        cycle, description, files, checks_text, focus
+    )
+}
+
+fn fixer_briefing(description: &str, files: &str, digest: &str, tests_report: &str, cycle: usize, max: usize) -> String {
+    format!(
+        "Proyecto:\n{}\n\nArchivos del proyecto:\n{}\n\nEl proyecto NO pasa la verificación (ciclo {} de {}).\n\n\
+         SALIDA LITERAL DE LAS COMPROBACIONES QUE FALLAN:\n{}\n\nREPORTE DEL AGENTE DE PRUEBAS:\n{}\n\n\
+         Encuentra la causa raíz y corrígela con el cambio mínimo. Lee los archivos antes de modificarlos. \
+         Después ejecuta el comando que fallaba para comprobar que ahora funciona.",
+        description, files, cycle, max,
+        if digest.is_empty() { "(ninguna: fallan los tests escritos por el agente de pruebas)" } else { digest },
+        tests_report.chars().take(4_000).collect::<String>()
+    )
+}
+
+/// Bucle de verificación: pruebas → (si fallan) corrección → pruebas, hasta max_cycles ciclos.
+pub async fn verify_project(
+    client: &OllamaClient,
+    config: &AgentsConfig,
+    default_model: &str,
+    workspace: &Workspace,
+    description: &str,
+    approver: &mut dyn Approver,
+    log_file: Option<&Path>,
+) -> Result<VerificationOutcome> {
+    let settings = &config.verification;
+    let tests_agent = config.agents.iter().find(|a| a.id == settings.tests_agent);
+    let fixer_agent = config.agents.iter().find(|a| a.id == settings.fixer_agent);
+    let mut approved_checks = false;
+    let mut last_fix: Option<String> = None;
+    let mut outcome = VerificationOutcome { status: VerificationStatus::Unverifiable, cycles: 0, checks: Vec::new(), last_failure: None };
+
+    for cycle in 1..=settings.max_cycles {
+        outcome.cycles = cycle;
+        println!("\n{}", format!("━━━ VERIFICACIÓN · CICLO {}/{} ━━━", cycle, settings.max_cycles).bright_yellow().bold());
+        let files = workspace.execute("list_files", &serde_json::json!({}), approver).await;
+        let checks = detect_checks(workspace.root());
+
+        // 1. El agente de pruebas escribe o ejecuta los tests
+        let mut tests_report = String::new();
+        if let Some(agent) = tests_agent {
+            let model = agent.model.as_deref().unwrap_or(default_model);
+            println!("{}", format!("🧪 {} ({})", agent.name, model).bright_green());
+            let briefing = verification_briefing(description, &files, &checks, cycle, last_fix.as_deref());
+            let tests_workspace = Workspace::new(workspace.root())?.with_write_guard(is_test_path, TESTS_ONLY_MESSAGE);
+            match agent.run(client, model, &tests_workspace, &briefing, config.vision.as_ref(), approver, log_file).await {
+                Ok(report) => {
+                    println!("{}", report.trim().bright_white());
+                    tests_report = report;
+                }
+                Err(e) => println!("{}", format!("⚠️  El agente de pruebas no terminó: {:#}", e).bright_yellow()),
+            }
+        }
+        // El agente pudo añadir tests o scripts: se vuelven a detectar las comprobaciones
+        let checks = detect_checks(workspace.root());
+        outcome.checks = checks.iter().map(|c| c.name.clone()).collect();
+
+        // 2. El programa ejecuta las comprobaciones y decide con el código de salida
+        let mut results = Vec::new();
+        if !checks.is_empty() {
+            if !approved_checks {
+                let list: Vec<String> = checks.iter().map(|c| match &c.kind {
+                    CheckKind::Command(cmd) => format!("    $ {}", cmd),
+                    CheckKind::StaticLinks => format!("    {}", c.name),
+                }).collect();
+                approved_checks = approver.approve(&format!("Verificación: ejecutar las comprobaciones del proyecto\n{}", list.join("\n")));
+                if !approved_checks {
+                    outcome.status = VerificationStatus::Skipped;
+                    return Ok(outcome);
+                }
+            }
+            println!("{}", "🔎 Comprobaciones del programa:".bright_green());
+            results = run_checks(workspace, &checks).await;
+        }
+        let reported = reported_status(&tests_report);
+        if results.is_empty() && reported.is_none() {
+            outcome.status = VerificationStatus::Unverifiable;
+            return Ok(outcome);
+        }
+        let checks_pass = results.iter().all(|r| r.passed);
+        if checks_pass && reported != Some(false) {
+            outcome.status = VerificationStatus::Passed;
+            outcome.last_failure = None;
+            return Ok(outcome);
+        }
+        let digest = failure_digest(&results);
+        outcome.status = VerificationStatus::Failed;
+        outcome.last_failure = Some(if digest.is_empty() { tests_report.clone() } else { digest.clone() });
+        if let Some(path) = log_file {
+            let _ = crate::chat_log::append(path, &format!("Verificación · ciclo {} · fallos", cycle), outcome.last_failure.as_deref().unwrap_or(""));
+        }
+
+        // 3. Si quedan ciclos, el corrector arregla los fallos
+        if cycle == settings.max_cycles {
+            break;
+        }
+        let Some(fixer) = fixer_agent else {
+            println!("{}", format!("⚠️  No hay agente '{}' para corregir los fallos.", settings.fixer_agent).bright_yellow());
+            break;
+        };
+        let model = fixer.model.as_deref().unwrap_or(default_model);
+        println!("\n{}", format!("🛠️  {} ({})", fixer.name, model).bright_green());
+        let briefing = fixer_briefing(description, &files, &digest, &tests_report, cycle, settings.max_cycles);
+        match fixer.run(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file).await {
+            Ok(summary) => {
+                println!("{}", summary.trim().bright_white());
+                last_fix = Some(summary);
+            }
+            Err(e) => {
+                println!("{}", format!("⚠️  El corrector no terminó: {:#}", e).bright_yellow());
+                last_fix = Some(format!("(el corrector no terminó: {:#})", e));
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("verify_test_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, content) in files {
+            let full = dir.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+        dir
+    }
+
+    fn commands(checks: &[Check]) -> Vec<String> {
+        checks.iter().map(|c| match &c.kind { CheckKind::Command(cmd) => cmd.clone(), CheckKind::StaticLinks => "enlaces".into() }).collect()
+    }
+
+    #[test]
+    fn test_agent_may_only_write_test_files() {
+        for ok in ["test/total.test.js", "tests/test_calc.py", "src/__tests__/App.jsx", "src/App.spec.ts", "pkg/calc_test.go", "./test_x.py"] {
+            assert!(is_test_path(ok), "{} debería permitirse", ok);
+        }
+        for no in ["src/total.js", "package.json", "src/App.jsx", "latest/index.js", "contest.py"] {
+            assert!(!is_test_path(no), "{} no debería permitirse", no);
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_workspace_rejects_production_writes() {
+        let dir = project("guard", &[("src/total.js", "x")]);
+        let workspace = Workspace::new(&dir).unwrap().with_write_guard(is_test_path, TESTS_ONLY_MESSAGE);
+        struct Yes;
+        impl Approver for Yes { fn approve(&mut self, _: &str) -> bool { true } }
+        let denied = workspace.execute("write_file", &serde_json::json!({"path": "src/total.js", "content": "y"}), &mut Yes).await;
+        assert!(denied.starts_with("Error: El agente de pruebas solo puede escribir"), "{}", denied);
+        assert_eq!(std::fs::read_to_string(dir.join("src/total.js")).unwrap(), "x");
+        let allowed = workspace.execute("write_file", &serde_json::json!({"path": "test/a.test.js", "content": "ok"}), &mut Yes).await;
+        assert!(allowed.contains("guardado"), "{}", allowed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_node_project_in_a_subfolder() {
+        let dir = project("node", &[("app/package.json", r#"{"scripts":{"dev":"vite","build":"vite build","test":"vitest"},"dependencies":{"react":"^19.0.0"}}"#), ("app/src/main.jsx", "")]);
+        assert_eq!(commands(&detect_checks(&dir)), vec![
+            "cd 'app' && npm install --no-audit --no-fund",
+            "cd 'app' && npm run build",
+            "cd 'app' && CI=true npm test",
+        ]);
+        std::fs::create_dir_all(dir.join("app/node_modules/react")).unwrap();
+        std::fs::write(dir.join("app/package.json"), r#"{"scripts":{"build":"vite build","test":"echo \"Error: no test specified\" && exit 1"},"dependencies":{"react":"^19.0.0"}}"#).unwrap();
+        assert_eq!(commands(&detect_checks(&dir)), vec!["cd 'app' && npm run build"], "sin reinstalar ni el test por defecto de npm");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_rust_python_and_static_sites() {
+        let rust = project("rust", &[("Cargo.toml", "[package]"), ("src/main.rs", "fn main(){}")]);
+        assert_eq!(commands(&detect_checks(&rust)), vec!["cargo build --quiet", "cargo test --quiet"]);
+        let python = project("py", &[("calc.py", "x=1"), ("tests/test_calc.py", "")]);
+        let found = commands(&detect_checks(&python));
+        assert!(found[0].starts_with("python3 -m compileall") && found[1] == "python3 -m pytest -q");
+        let web = project("web", &[("index.html", "<link href='css/estilos.css'>")]);
+        assert_eq!(commands(&detect_checks(&web)), vec!["enlaces"]);
+        assert!(detect_checks(&project("vacio", &[("notas.md", "hola")])).is_empty());
+        for d in [rust, python, web] { let _ = std::fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn finds_missing_local_references() {
+        let dir = project("links", &[
+            ("index.html", r##"<link href="css/estilos.css"><img src="assets/logo.svg"><a href="https://ejemplo.com">x</a><a href="#arriba">y</a><script src="/js/app.js"></script>"##),
+            ("css/estilos.css", "body{}"),
+        ]);
+        assert_eq!(missing_static_references(&dir), vec![
+            "index.html referencia 'assets/logo.svg', que no existe",
+            "index.html referencia '/js/app.js', que no existe",
+        ]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_status_reported_by_the_tests_agent() {
+        assert_eq!(reported_status("Resumen\nESTADO: OK\nTESTS: 3/3"), Some(true));
+        assert_eq!(reported_status("**ESTADO:** FALLOS\nTESTS: 1/3"), Some(false));
+        assert_eq!(reported_status("Todo parece bien"), None);
+    }
+
+    #[tokio::test]
+    async fn runs_checks_and_keeps_the_end_of_the_output() {
+        let dir = project("run", &[("index.html", "<img src='falta.png'>")]);
+        let workspace = Workspace::new(&dir).unwrap();
+        let checks = vec![
+            Check { name: "falla".into(), kind: CheckKind::Command("for i in $(seq 1 3000); do echo linea$i; done; echo ERROR FINAL >&2; exit 2".into()) },
+            Check { name: "pasa".into(), kind: CheckKind::Command("true".into()) },
+            Check { name: "enlaces".into(), kind: CheckKind::StaticLinks },
+        ];
+        let results = run_checks(&workspace, &checks).await;
+        assert!(!results[0].passed && results[1].passed && !results[2].passed);
+        assert!(results[0].output.contains("código de salida: 2") && results[0].output.trim_end().ends_with("ERROR FINAL"));
+        assert!(failure_digest(&results).contains("### enlaces\nindex.html referencia 'falta.png'"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

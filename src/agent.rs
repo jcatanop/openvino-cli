@@ -50,8 +50,36 @@ pub struct AgentsConfig {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub library: LibraryConfig,
+    #[serde(default)]
+    pub verification: VerificationConfig,
     #[serde(rename = "agent", default)]
     pub agents: Vec<Agent>,
+}
+
+/// Verificación de /project: bucle pruebas → corrección → pruebas antes de dar el proyecto por terminado.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VerificationConfig {
+    pub enabled: bool,
+    /// Ciclos como máximo (pruebas y, si fallan, corrección); entre 1 y 5
+    pub max_cycles: usize,
+    /// Agente que ejecuta o escribe las pruebas
+    pub tests_agent: String,
+    /// Agente que corrige los fallos
+    pub fixer_agent: String,
+}
+
+impl Default for VerificationConfig {
+    fn default() -> Self {
+        Self { enabled: true, max_cycles: 3, tests_agent: "tests".into(), fixer_agent: "fixer".into() }
+    }
+}
+
+impl VerificationConfig {
+    /// Los agentes de verificación no reciben tareas del planificador: actúan al final.
+    pub fn is_verification_agent(&self, id: &str) -> bool {
+        self.enabled && (id == self.tests_agent || id == self.fixer_agent)
+    }
 }
 
 /// Opciones de la biblioteca: búsqueda por significado (embeddings).
@@ -132,6 +160,9 @@ pub(crate) fn parse_config(content: &str) -> Result<AgentsConfig> {
     let agents = &config.agents;
     if agents.is_empty() {
         bail!("no hay ningún [[agent]] definido");
+    }
+    if !(1..=5).contains(&config.verification.max_cycles) {
+        bail!("[verification] max_cycles debe estar entre 1 y 5 (es {})", config.verification.max_cycles);
     }
     let mut ids = HashSet::new();
     for agent in agents {
@@ -285,12 +316,27 @@ fn review_limit_reached(reviews: &mut HashMap<String, usize>, tool: &str, args: 
 /// Algunos modelos (p. ej. qwen2.5-coder) escriben la llamada a la herramienta como JSON
 /// en el texto en lugar de usar `tool_calls`. Reconoce ese formato, con o sin ```json o <tool_call>.
 pub(crate) fn parse_text_tool_calls(content: &str) -> Vec<ToolCall> {
+    // 1. Toda la respuesta es JSON (con o sin ```json o <tool_call>)
     let mut text = content.trim();
     for (start, end) in [("```json", "```"), ("```", "```"), ("<tool_call>", "</tool_call>")] {
         if let Some(inner) = text.strip_prefix(start).and_then(|t| t.strip_suffix(end)) {
             text = inner.trim();
         }
     }
+    let calls = tool_calls_from_json(text);
+    if !calls.is_empty() {
+        return calls;
+    }
+    // 2. Texto con bloques de código o <tool_call> intercalados (qwen2.5-coder lo hace a menudo)
+    let blocks = regex::Regex::new(r"(?s)```(?:json)?\s*(.*?)```|<tool_call>(.*?)</tool_call>").unwrap();
+    blocks.captures_iter(content)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        .flat_map(|m| tool_calls_from_json(m.as_str().trim()))
+        .collect()
+}
+
+/// Llamadas a herramientas en un texto que es uno o varios objetos JSON (o un arreglo de ellos).
+fn tool_calls_from_json(text: &str) -> Vec<ToolCall> {
     // Puede haber varios objetos JSON seguidos (uno por línea) o un arreglo de llamadas
     let Ok(values) = serde_json::Deserializer::from_str(text).into_iter::<Value>().collect::<Result<Vec<_>, _>>() else {
         return Vec::new();
@@ -305,7 +351,9 @@ pub(crate) fn parse_text_tool_calls(content: &str) -> Vec<ToolCall> {
             if !tools::is_known_tool(&name) {
                 return None;
             }
-            let arguments = match v.get("arguments").cloned().unwrap_or(Value::Null) {
+            // Algunos modelos (llama3.1) escriben "parameters" en lugar de "arguments"
+            let raw = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or(Value::Null);
+            let arguments = match raw {
                 Value::String(s) => serde_json::from_str(&s).ok()?,
                 other => other,
             };
@@ -403,6 +451,21 @@ mod tests {
     }
 
     #[test]
+    fn verification_config_defaults_and_limits() {
+        let base = "[[agent]]\nid = \"a\"\nname = \"A\"\ntools = []\nprompt = \"p\"\n";
+        let config = parse_config(base).unwrap();
+        assert!(config.verification.enabled);
+        assert_eq!(config.verification.max_cycles, 3);
+        assert!(config.verification.is_verification_agent("tests") && config.verification.is_verification_agent("fixer"));
+        assert!(!config.verification.is_verification_agent("a"));
+        let custom = parse_config(&format!("[verification]\nmax_cycles = 2\ntests_agent = \"qa\"\n{}", base)).unwrap();
+        assert_eq!((custom.verification.max_cycles, custom.verification.tests_agent.as_str()), (2, "qa"));
+        assert!(parse_config(&format!("[verification]\nmax_cycles = 9\n{}", base)).is_err());
+        let off = parse_config(&format!("[verification]\nenabled = false\n{}", base)).unwrap();
+        assert!(!off.verification.is_verification_agent("tests"), "desactivada, tests puede recibir tareas");
+    }
+
+    #[test]
     fn splits_agent_id_from_task() {
         let agents = parse_config(DEFAULT_AGENTS).unwrap().agents;
         let (agent, task) = split_agent_task(&agents, "textos Escribe un eslogan");
@@ -439,6 +502,21 @@ mod tests {
         let text = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"suma.py\", \"content\": \"print(5)\"}}  \n{\"name\": \"run_command\", \"arguments\": {\"command\": \"python3 suma.py\"}}";
         let names: Vec<_> = parse_text_tool_calls(text).into_iter().map(|c| c.function.name).collect();
         assert_eq!(names, vec!["write_file", "run_command"]);
+    }
+
+    #[test]
+    fn parses_fenced_calls_mixed_with_prose() {
+        let text = "Primero leo el archivo:\n\n```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/total.js\"}}\n```\n\n\
+                    Luego ejecuto los tests:\n\n```json\n{\n  \"name\": \"run_command\",\n  \"arguments\": {\"command\": \"npm test\"}\n}\n```\nCausa raíz: ...";
+        let names: Vec<_> = parse_text_tool_calls(text).into_iter().map(|c| c.function.name).collect();
+        assert_eq!(names, vec!["read_file", "run_command"]);
+        assert!(parse_text_tool_calls("Un ejemplo:\n```js\nconst x = 1;\n```").is_empty(), "el código que no es una llamada se ignora");
+    }
+
+    #[test]
+    fn accepts_parameters_as_arguments() {
+        let calls = parse_text_tool_calls(r##"{"name": "write_file", "parameters": {"path": "README.md", "content": "# Hola"}}"##);
+        assert_eq!(calls[0].function.arguments["path"], "README.md");
     }
 
     #[test]

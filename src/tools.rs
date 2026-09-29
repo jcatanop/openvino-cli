@@ -23,6 +23,8 @@ pub trait Approver {
 /// Carpeta de trabajo de los agentes. Ninguna herramienta puede leer ni escribir fuera de ella.
 pub struct Workspace {
     root: PathBuf,
+    /// Si está definido, solo se pueden escribir las rutas que acepta (con el mensaje de rechazo)
+    write_guard: Option<(fn(&str) -> bool, &'static str)>,
 }
 
 impl Workspace {
@@ -30,10 +32,16 @@ impl Workspace {
         let root = root.into();
         fs::create_dir_all(&root)
             .with_context(|| format!("No se pudo crear el workspace {}", root.display()))?;
-        Ok(Self { root: root.canonicalize()? })
+        Ok(Self { root: root.canonicalize()?, write_guard: None })
     }
 
-    pub fn root(&self) -> &Path {
+    /// Restringe qué archivos se pueden escribir (p. ej. el agente de pruebas solo escribe tests).
+    pub fn with_write_guard(mut self, allowed: fn(&str) -> bool, message: &'static str) -> Self {
+        self.write_guard = Some((allowed, message));
+        self
+    }
+
+        pub fn root(&self) -> &Path {
         &self.root
     }
 
@@ -123,6 +131,26 @@ impl Workspace {
         Ok(truncate(&text, MAX_OUTPUT_CHARS))
     }
 
+    /// Ejecuta un comando de verificación (sin pedir confirmación: el llamante ya la pidió) y
+    /// devuelve su código de salida y la salida combinada. Se conserva el FINAL de la salida,
+    /// que es donde los compiladores y los tests muestran el error.
+    pub async fn run_check(&self, command: &str, timeout: Duration, max_chars: usize) -> Result<(Option<i32>, String)> {
+        let mut child = tokio::process::Command::new("sh");
+        child.arg("-c").arg(command).current_dir(&self.root).kill_on_drop(true);
+        crate::data::apply_python_environment(&mut child);
+        let output = tokio::time::timeout(timeout, child.output())
+            .await
+            .map_err(|_| anyhow::anyhow!("'{}' superó el límite de {} s", command, timeout.as_secs()))??;
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let total = text.chars().count();
+        let tail = if total > max_chars {
+            format!("[... {} caracteres anteriores omitidos]\n{}", total - max_chars, text.chars().skip(total - max_chars).collect::<String>())
+        } else {
+            text
+        };
+        Ok((output.status.code(), tail))
+    }
+
     /// Ejecuta una herramienta pedida por el modelo. Los errores se devuelven como texto
     /// para que el modelo pueda corregirse en el siguiente paso.
     pub async fn execute(&self, name: &str, args: &Value, approver: &mut dyn Approver) -> String {
@@ -143,6 +171,11 @@ impl Workspace {
             "read_file" => self.read_file(arg("path")?),
             "write_file" => {
                 let (path, content) = (arg("path")?, arg("content")?);
+                if let Some((allowed, message)) = self.write_guard {
+                    if !allowed(path) {
+                        bail!("{} ('{}')", message, path);
+                    }
+                }
                 let exists = self.resolve(path)?.exists();
                 let description = format!(
                     "{} '{}' ({} líneas):\n{}",

@@ -40,6 +40,17 @@ web_tools = true
 # embedding_model = "nomic-embed-text"
 # min_similarity = 0.55
 
+# Verificación de /project: al terminar las tareas, el agente de pruebas escribe o ejecuta los
+# tests, el programa ejecuta las comprobaciones del tipo de proyecto (npm install/build/test,
+# cargo build/test, pytest, go build/test, enlaces de un HTML estático) y decide con su código de
+# salida. Si algo falla, el agente corrector lo arregla y se vuelve a comprobar, hasta max_cycles
+# ciclos. Los agentes de verificación no reciben tareas del planificador.
+[verification]
+enabled = true
+max_cycles = 3
+tests_agent = "tests"
+fixer_agent = "fixer"
+
 # Modelo que planifica /project y reparte las tareas entre los agentes
 [orchestrator]
 model = "batiai/gemma4-e4b:q4"

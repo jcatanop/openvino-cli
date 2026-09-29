@@ -32,6 +32,7 @@ Cliente de terminal escrito en Rust para trabajar con modelos de IA **locales** 
 - [Skills](#skills)
 - [Agentes](#agentes)
 - [Orquestador de proyectos](#orquestador-de-proyectos)
+  - [Verificación: pruebas → corrección → pruebas](#verificación-pruebas--corrección--pruebas)
 - [Seguir trabajando en un proyecto existente](#seguir-trabajando-en-un-proyecto-existente)
 - [Configuración: agents.toml](#configuración-agentstoml)
 - [Elegir modelos para cada rol: /set_agents](#elegir-modelos-para-cada-rol-set_agents)
@@ -329,7 +330,7 @@ Muchas páginas generan su contenido con JavaScript (por ejemplo, crates.io) y a
 
 ## Búsqueda en internet automática
 
-Cuando le preguntas algo que no sabe con seguridad (la última versión de una librería, la API de un framework nuevo, un error concreto), el modelo puede **buscar en internet y leer páginas por su cuenta** antes de responder. Funciona en el chat y en los agentes `codigo` y `textos`.
+Cuando le preguntas algo que no sabe con seguridad (la última versión de una librería, la API de un framework nuevo, un error concreto), el modelo puede **buscar en internet y leer páginas por su cuenta** antes de responder. Funciona en el chat y en los agentes que tengan `web_search` y `read_webpage` en su lista de herramientas (por defecto, `textos`).
 
 ```
 Tú > Lee la documentación de https://docs.rs/tokio/latest/tokio/macro.select.html y explícame qué hace select!
@@ -597,10 +598,12 @@ Agentes incluidos por defecto:
 
 | id | Rol | Herramientas |
 |---|---|---|
-| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `web_search`, `read_webpage`, `search_library`, `activate_skill`, `read_skill_file`, `run_skill_script` |
+| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `search_library`, `activate_skill`, `read_skill_file`, `run_skill_script` |
 | `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage`, `search_library`, `activate_skill`, `read_skill_file` |
 | `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual`, `search_library`, `activate_skill`, `read_skill_file` |
 | `datos` | Analiza datos escribiendo y ejecutando Python (lo usa `/data`) | `list_files`, `read_file`, `write_file`, `run_command` |
+| `tests` | Escribe y ejecuta las pruebas del proyecto (verificación de `/project`) | `list_files`, `read_file`, `write_file`, `run_command` |
+| `fixer` | Corrige los fallos que encuentran las pruebas (verificación de `/project`) | `list_files`, `read_file`, `write_file`, `run_command` |
 
 Herramientas disponibles:
 
@@ -653,7 +656,55 @@ ser un index.html que use el logo y los textos.
 2. **Confirmación.** Se muestra el plan y la carpeta del proyecto (`workspace/<nombre>`). Solo se ejecuta si respondes `s`. Si no te convence, responde `n` y reformula la descripción. Si la carpeta ya existe, el programa lo avisa y sugiere cómo continuar ese proyecto en lugar de crear uno nuevo.
 3. **Ejecución.** Las tareas se ejecutan en orden. Cada agente recibe la descripción del proyecto, un resumen de lo que ya hicieron los agentes anteriores (y la indicación de leer sus archivos) y su propia tarea. No ve las tareas de los demás, para que no haga el trabajo de otros.
 4. **Errores.** Si una tarea falla, se pregunta si continuar con las siguientes.
-5. **Informe.** Al final se muestran las tareas completadas, el tiempo total y los archivos creados. El resultado también queda en el log de la sesión.
+5. **Verificación.** Antes de dar el proyecto por terminado, se comprueba que funciona y se corrigen los fallos (ver abajo).
+6. **Informe.** Al final se muestran las tareas completadas, el resultado de la verificación, el tiempo total y los archivos creados. El resultado también queda en el log de la sesión.
+
+### Verificación: pruebas → corrección → pruebas
+
+Que los agentes terminen sus tareas no significa que el resultado funcione. Por eso, al terminar, `/project` ejecuta un bucle de verificación de hasta 3 ciclos:
+
+1. **Pruebas:** el agente `tests` detecta el tipo de proyecto, escribe una suite mínima si no hay tests y los ejecuta.
+2. **Comprobaciones del programa:** el programa ejecuta las comprobaciones estándar del tipo de proyecto y **decide con su código de salida**, no con lo que diga un agente (un modelo pequeño puede escribir "todo OK" sin haber compilado nada). Si el agente de pruebas declara `ESTADO: FALLOS`, también cuenta como fallo.
+
+   | Proyecto | Comprobaciones |
+   |---|---|
+   | `package.json` (también en una subcarpeta) | `npm install` si faltan dependencias, `npm run build` si hay script `build`, `CI=true npm test` si hay tests |
+   | `Cargo.toml` | `cargo build`, `cargo test` |
+   | Python | sintaxis de todos los `.py`; `pytest` (o `unittest` si pytest no está instalado) si hay tests |
+   | `go.mod` | `go build ./...`, `go test ./...` |
+   | Web estática (HTML sin `package.json`) | que existan todos los archivos locales enlazados con `src` y `href` |
+
+3. **Corrección:** si algo falla, el agente `fixer` recibe la **salida literal** del comando que falló (el final, donde aparece el error) y el reporte de pruebas, y aplica la corrección mínima. Después empieza el siguiente ciclo.
+
+El resultado aparece en el informe del proyecto:
+
+```
+━━━ VERIFICACIÓN · CICLO 1/3 ━━━
+🔎 Comprobaciones del programa:
+   $ CI=true npm test
+   ❌ Tests (npm test) (1 s)
+🛠️  Corrector de fallos (qwen2.5-coder:7b)
+━━━ VERIFICACIÓN · CICLO 2/3 ━━━
+   ✅ Tests (npm test) (1 s)
+
+✅ VERIFICADO en 2 ciclo(s) (Tests (npm test))
+```
+
+- **Si sigue fallando** al agotar los ciclos, el informe dice **"NO PASÓ la verificación: el proyecto no está terminado"**, muestra el último error y sugiere cómo seguir (`/project <carpeta>: <el error>`).
+- **Sin nada que comprobar** (por ejemplo, un proyecto solo de textos), el informe dice "SIN VERIFICAR".
+- Las comprobaciones piden confirmación una vez (con `t` quedan aprobadas junto con el resto del proyecto). `npm install` descarga dependencias de internet.
+- También se verifica al continuar un proyecto (`/project <carpeta>: <cambios>`).
+- El planificador no asigna tareas a los agentes `tests` y `fixer`: actúan solo en la verificación.
+
+Se configura en `agents.toml`:
+
+```toml
+[verification]
+enabled = true          # false la desactiva
+max_cycles = 3          # entre 1 y 5
+tests_agent = "tests"   # agente que escribe y ejecuta las pruebas
+fixer_agent = "fixer"   # agente que corrige los fallos
+```
 
 ## Seguir trabajando en un proyecto existente
 
@@ -705,6 +756,10 @@ min_similarity = 0.55
 [skills]
 model = "gemma4:12b"
 think = false
+
+# Bucle de verificación de /project (ver Orquestador de proyectos)
+[verification]
+max_cycles = 3
 
 # Modelo que planifica /project
 [orchestrator]
@@ -807,6 +862,7 @@ src/
 ├── tools.rs         # Herramientas y límites del workspace
 ├── vision.rs        # review_visual: renderizado y revisión con un modelo de visión
 ├── orchestrator.rs  # Planificación y ejecución de /project
+├── verify.rs        # Verificación de /project: comprobaciones y bucle pruebas → corrección
 ├── benchmark.rs     # Pruebas y recomendaciones de /set_agents
 ├── council.rs       # Consejo (/council): roles, debate y síntesis
 ├── skills.rs        # Skills: carga, validación, herramientas y registro de confianza
