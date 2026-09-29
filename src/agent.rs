@@ -299,7 +299,12 @@ impl Agent {
                         bail!("El modelo no consigue escribir una llamada válida a '{}' (lo intentó {} veces). Puede que la \
                                respuesta sea demasiado larga: prueba a dividir la tarea en partes más pequeñas.", tool, malformed_replies);
                     }
-                    println!("{}", format!("   ↳ Llamada a '{}' con JSON no válido; se pide al modelo que la repita", tool).bright_black());
+                    println!("{}", format!("   ↳ Llamada a '{}' con JSON no válido; se pide al modelo que la repita: {}", tool,
+                        reply.content.trim().chars().take(160).collect::<String>().replace('\n', " ")).bright_black());
+                    // Respuesta completa en el log de la sesión, para poder ver qué escribió el modelo
+                    if let Some(path) = log_file {
+                        let _ = chat_log::append(path, &format!("{} · llamada no válida a {}", self.name, tool), &reply.content);
+                    }
                     messages.push(reply);
                     messages.push(AgentMessage::new("user", &format!(
                         "Error: tu llamada a '{}' no es JSON válido y no se ejecutó. Repítela como JSON válido: los textos van entre \
@@ -433,8 +438,27 @@ fn attempted_tool_call(content: &str) -> Option<String> {
     name
 }
 
+/// Escapa los saltos de línea y tabuladores escritos tal cual dentro de las cadenas: JSON no los
+/// admite, pero los modelos los escriben a menudo al poner código en "content".
+fn escape_control_characters(text: &str) -> String {
+    let (mut out, mut in_string, mut escaped) = (String::with_capacity(text.len()), false, false);
+    for c in text.chars() {
+        match c {
+            _ if escaped => { escaped = false; out.push(c); }
+            '\\' if in_string => { escaped = true; out.push(c); }
+            '"' => { in_string = !in_string; out.push(c); }
+            '\n' if in_string => out.push_str("\\n"),
+            '\r' if in_string => out.push_str("\\r"),
+            '\t' if in_string => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Convierte en cadenas JSON las que los modelos de código escriben a su manera: r#"..."# (Rust) y
 /// """...""" (Python). En JSON válido no pueden aparecer, porque dentro de una cadena las comillas van escapadas.
+/// También escapa los saltos de línea literales dentro de las cadenas.
 fn repair_json_strings(text: &str) -> String {
     let mut repaired = text.to_string();
     for pattern in [r###"(?s)r##"(.*?)"##"###, r###"(?s)r#"(.*?)"#"###, r###"(?s)"""(.*?)""""###] {
@@ -443,7 +467,7 @@ fn repair_json_strings(text: &str) -> String {
             serde_json::to_string(&c[1]).unwrap_or_default()
         }).into_owned();
     }
-    repaired
+    escape_control_characters(&repaired)
 }
 
 /// Llamadas a herramientas en un texto que es uno o varios objetos JSON (o un arreglo de ellos).
@@ -660,6 +684,14 @@ mod tests {
         // Un JSON válido que contiene r#"..."# escapado no se altera
         let valid = r###"{"name": "write_file", "arguments": {"path": "a.rs", "content": "let s = r#\"x\"#;"}}"###;
         assert_eq!(parse_text_tool_calls(valid)[0].function.arguments["content"], "let s = r#\"x\"#;");
+    }
+
+    #[test]
+    fn escapes_literal_newlines_inside_strings() {
+        let text = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"src/main.rs\",\n \"content\": \"fn main() {\n\tprintln!(\\\"hola\\\");\n}\"}}";
+        let calls = parse_text_tool_calls(text);
+        assert_eq!(calls.len(), 1, "{}", text);
+        assert_eq!(calls[0].function.arguments["content"], "fn main() {\n\tprintln!(\"hola\");\n}");
     }
 
     #[test]
