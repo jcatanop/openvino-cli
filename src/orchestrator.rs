@@ -213,6 +213,15 @@ fn research_task(topic: &ResearchTopic) -> String {
     )
 }
 
+fn is_reference_path(path: &str) -> bool {
+    let path = path.trim().trim_start_matches("./");
+    path.strip_prefix(REFERENCE_DIR).and_then(|p| p.strip_prefix('/'))
+        .is_some_and(|name| name.starts_with(REFERENCE_PREFIX) && name.ends_with(".md") && !name.contains('/'))
+}
+
+const REFERENCE_ONLY_MESSAGE: &str = "El investigador solo puede escribir la hoja de referencia, en la ruta exacta que indica \
+la tarea (docs/referencia-<tema>.md)";
+
 /// Hojas de referencia que existen en el proyecto (rutas relativas).
 pub fn reference_files(root: &std::path::Path) -> Vec<String> {
     let mut files: Vec<String> = std::fs::read_dir(root.join(REFERENCE_DIR)).into_iter().flatten().flatten()
@@ -535,7 +544,18 @@ pub async fn run_plan(
         // Las hojas de referencia que ya escribió el investigador se señalan al resto de agentes
         let references = if agent.id == config.orchestrator.research_agent { Vec::new() } else { reference_files(workspace.root()) };
         let briefing = task_briefing(description, plan, i, &outcomes, &config.agents, &references);
-        let result = agent.run(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file).await;
+        // El investigador solo escribe hojas de referencia, con el nombre en el que las buscan los demás
+        let result = if agent.id == config.orchestrator.research_agent {
+            match Workspace::new(workspace.root()) {
+                Ok(guarded) => {
+                    let guarded = guarded.with_write_guard(is_reference_path, REFERENCE_ONLY_MESSAGE);
+                    agent.run(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file).await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            agent.run(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file).await
+        };
         match &result {
             Ok(summary) => println!("{} {}", "✅".bright_green(), summary.trim()),
             Err(e) => println!("{} {:#}", "❌ La tarea falló:".bright_red(), e),
@@ -617,6 +637,8 @@ mod tests {
         assert_eq!(reference_files(&dir), vec![reference_path("Chakra UI")]);
         let notes = reference_notes(&dir, 100).unwrap();
         assert!(notes.starts_with("### docs/referencia-chakra-ui.md") && notes.ends_with("[...]"));
+        assert!(is_reference_path("docs/referencia-react.md") && is_reference_path("./docs/referencia-react.md"));
+        assert!(!is_reference_path("docs/synchron_guide.md") && !is_reference_path("src/main.rs") && !is_reference_path("docs/referencia-a/b.md"));
         assert!(research_task(&ResearchTopic { topic: "Chakra UI".into(), reason: "v3".into() }).contains("docs/referencia-chakra-ui.md"));
     }
 
