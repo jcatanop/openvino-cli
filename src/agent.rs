@@ -32,6 +32,21 @@ Reglas:
 - Si una herramienta devuelve un error, corrige el problema y vuelve a intentarlo.
 - Cuando termines, responde sin llamar herramientas con un resumen breve de lo que hiciste, en español.";
 
+/// Se añade a las reglas de los agentes que pueden editar archivos por partes.
+const EDIT_RULES: &str = "- Para cambiar parte de un archivo existente usa edit_file, que sustituye un texto exacto por otro; \
+usa write_file solo para archivos nuevos o para reescribir uno entero. old_string debe copiarse literalmente del archivo \
+(léelo antes con read_file) e incluir las líneas justas para que sea único. Ejemplo:
+  {\"name\": \"edit_file\", \"arguments\": {\"path\": \"src/lib.rs\", \"old_string\": \"a - b\", \"new_string\": \"a + b\"}}";
+
+/// Se añade a las reglas de los agentes que pueden ejecutar las comprobaciones del proyecto.
+const CHECK_RULES: &str = "- Para comprobar tu trabajo usa run_checks: instala, compila y ejecuta los tests según el tipo de proyecto \
+y te dice qué falla, con el error literal. Ejemplo: {\"name\": \"run_checks\", \"arguments\": {\"path\": \".\"}}";
+
+/// Se añade a las reglas de los agentes que pueden ejecutar comandos.
+const COMMAND_RULES: &str = "- Los comandos tienen un tiempo límite y no son interactivos: no arranques servidores (npm run dev, npm start...) \
+ni generadores de proyectos (create-react-app, npm create, cargo new...). Crea la estructura del proyecto escribiendo \
+sus archivos (package.json, Cargo.toml...) con write_file. Si un comando falla, no lo repitas igual: corrige la causa primero.";
+
 /// Se añade a las reglas de los agentes que pueden buscar en internet.
 pub const WEB_RULES: &str = "- Si necesitas información que no conoces con seguridad (por ejemplo, la API de una librería o framework reciente, \
 o un error concreto), búscala con web_search y lee la documentación oficial con read_webpage antes de escribir código. \
@@ -201,9 +216,11 @@ impl Agent {
             prompt.push_str("\n\n");
             prompt.push_str(&memory);
         }
-        if self.tools.iter().any(|t| t == WEB_SEARCH_TOOL) {
-            prompt.push('\n');
-            prompt.push_str(WEB_RULES);
+        for (tool, rules) in [("edit_file", EDIT_RULES), ("run_checks", CHECK_RULES), ("run_command", COMMAND_RULES), (WEB_SEARCH_TOOL, WEB_RULES)] {
+            if self.tools.iter().any(|t| t == tool) {
+                prompt.push('\n');
+                prompt.push_str(rules);
+            }
         }
         if self.tools.iter().any(|t| t == SEARCH_LIBRARY_TOOL) {
             if let Some(section) = library::global().prompt_section() {
@@ -238,6 +255,10 @@ impl Agent {
             AgentMessage::new("user", task),
         ];
         let mut reviews: HashMap<String, usize> = HashMap::new();
+        // Comandos que ya fallaron: repetirlos igual solo gasta tiempo. Tras cambiar un archivo se pueden
+        // repetir (el fallo puede estar corregido), salvo los que agotaron el tiempo límite.
+        let mut failed_commands: HashSet<String> = HashSet::new();
+        let mut timed_out_commands: HashSet<String> = HashSet::new();
         let scraper = WebScraper::new();
 
         for step in 1..=MAX_STEPS {
@@ -266,6 +287,8 @@ impl Agent {
                     format!("Error: no tienes permiso para usar '{}'. Herramientas disponibles: {}", name, self.tools.join(", "))
                 } else if let Some(refusal) = review_limit_reached(&mut reviews, &name, &arguments) {
                     refusal
+                } else if let Some(refusal) = repeated_failed_command(&failed_commands, &timed_out_commands, &name, &arguments) {
+                    refusal
                 } else if is_web_tool(&name) {
                     let out = execute_web_tool(&scraper, &name, &arguments).await;
                     // Guardar en el log de la sesión la página o los resultados completos
@@ -284,7 +307,16 @@ impl Agent {
                     println!("{}", format!("   ({} s) {}", started.elapsed().as_secs(), feedback.trim()).bright_magenta());
                     feedback
                 } else {
-                    workspace.execute(&name, &arguments, approver).await
+                    let out = workspace.execute(&name, &arguments, approver).await;
+                    if name == "run_command" && command_failed(&out) {
+                        if let Some(command) = arguments.get("command").and_then(|v| v.as_str()) {
+                            let set = if out.contains("superó el límite") { &mut timed_out_commands } else { &mut failed_commands };
+                            set.insert(normalize_command(command));
+                        }
+                    } else if matches!(name.as_str(), "write_file" | "edit_file") && !out.starts_with("Error:") {
+                        failed_commands.clear();
+                    }
+                    out
                 };
                 let first_line = output.lines().next().unwrap_or("");
                 println!("{}", format!("   ↳ {}", first_line.chars().take(120).collect::<String>()).bright_black());
@@ -294,6 +326,28 @@ impl Agent {
 
         bail!("El agente no terminó tras {} pasos. Prueba a dividir la tarea en partes más pequeñas.", MAX_STEPS)
     }
+}
+
+fn normalize_command(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Un comando falló si no se pudo ejecutar (error, timeout, rechazo) o terminó con código distinto de 0.
+fn command_failed(output: &str) -> bool {
+    output.starts_with("Error:") || (output.starts_with("Código de salida: ") && !output.starts_with("Código de salida: 0\n"))
+}
+
+/// Rechaza repetir exactamente un comando que ya falló sin que haya cambiado nada desde entonces,
+/// o que agotó el tiempo límite.
+fn repeated_failed_command(failed: &HashSet<String>, timed_out: &HashSet<String>, tool: &str, args: &Value) -> Option<String> {
+    let command = normalize_command(args.get("command").and_then(|v| v.as_str()).filter(|_| tool == "run_command")?);
+    if timed_out.contains(&command) {
+        return Some(format!("Error: el comando '{}' ya agotó el tiempo límite y volvería a hacerlo. No lo repitas: \
+                             usa otra estrategia (p. ej. escribe los archivos tú mismo en lugar de usar un generador).", command));
+    }
+    failed.contains(&command).then(|| format!(
+        "Error: el comando '{}' ya falló y no has cambiado ningún archivo desde entonces, así que fallaría igual. \
+         Lee el error y corrige la causa (edit_file o write_file) o usa otro comando.", command))
 }
 
 /// Cuenta las revisiones visuales por archivo; devuelve un mensaje de rechazo al superar el límite.
@@ -483,6 +537,23 @@ mod tests {
         assert!(review_limit_reached(&mut reviews, REVIEW_TOOL, &logo).is_some());
         assert!(review_limit_reached(&mut reviews, REVIEW_TOOL, &json!({ "path": "index.html" })).is_none());
         assert!(review_limit_reached(&mut reviews, "read_file", &logo).is_none());
+    }
+
+    #[test]
+    fn repeated_failed_commands_are_refused() {
+        assert!(command_failed("Código de salida: 1\n--- stdout ---"));
+        assert!(command_failed("Error: El comando superó el límite de 300 s"));
+        assert!(!command_failed("Código de salida: 0\n--- stdout ---"));
+        let (mut failed, mut timed_out) = (HashSet::new(), HashSet::new());
+        let test = json!({ "command": "cargo  test" });
+        assert!(repeated_failed_command(&failed, &timed_out, "run_command", &test).is_none());
+        failed.insert(normalize_command("cargo test"));
+        assert!(repeated_failed_command(&failed, &timed_out, "run_command", &test).is_some());
+        assert!(repeated_failed_command(&failed, &timed_out, "run_command", &json!({ "command": "cargo build" })).is_none());
+        assert!(repeated_failed_command(&failed, &timed_out, "read_file", &test).is_none());
+        failed.clear();
+        timed_out.insert(normalize_command("npx create-react-app ."));
+        assert!(repeated_failed_command(&failed, &timed_out, "run_command", &json!({ "command": "npx create-react-app ." })).unwrap().contains("tiempo"));
     }
 
     #[test]

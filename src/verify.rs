@@ -26,6 +26,8 @@ const SKIPPED_DIRS: [&str; 8] = ["node_modules", "target", ".venv", "venv", "dis
 pub enum CheckKind {
     /// Comando de shell; pasa si termina con código 0
     Command(String),
+    /// Falta el archivo que define el proyecto (siempre falla, con una explicación para el corrector)
+    MissingManifest(String),
     /// Web estática: todos los archivos locales referenciados con src/href deben existir
     StaticLinks,
 }
@@ -69,9 +71,56 @@ fn has_files(root: &Path, predicate: impl Fn(&Path) -> bool) -> bool {
         .any(|e| e.file_type().is_file() && predicate(e.path()))
 }
 
+/// Código fuente sin el archivo que define el proyecto: no se puede instalar, compilar ni probar.
+fn missing_manifests(root: &Path) -> Vec<Check> {
+    let with_extension = |extensions: &'static [&'static str]| move |p: &Path| {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.extension().is_some_and(|e| extensions.contains(&e.to_string_lossy().as_ref())) && !name.ends_with(".d.ts")
+    };
+    let mut checks = Vec::new();
+    let rules: [(&[&str], &str, &str); 3] = [
+        (&["jsx", "tsx", "ts"], "package.json",
+         "Hay archivos .jsx/.tsx/.ts pero no package.json: no se puede instalar ni compilar. Crea package.json con las \
+          dependencias y los scripts \"build\" (y \"test\" si hay tests); en una app web, también index.html y el punto de \
+          entrada (p. ej. src/main.jsx) y la configuración del empaquetador (p. ej. vite.config.js)."),
+        (&["rs"], "Cargo.toml", "Hay archivos .rs pero no Cargo.toml: crea Cargo.toml con [package] (name, version, edition) y src/main.rs o src/lib.rs."),
+        (&["go"], "go.mod", "Hay archivos .go pero no go.mod: créalo con 'module <nombre>' y la versión de Go."),
+    ];
+    for (extensions, manifest, explanation) in rules {
+        if has_files(root, with_extension(extensions)) && find_manifest(root, manifest).is_none() {
+            checks.push(Check { name: format!("Estructura del proyecto: falta {}", manifest), kind: CheckKind::MissingManifest(explanation.to_string()) });
+        }
+    }
+    checks
+}
+
+/// Descripción de una comprobación para mostrarla o pedir confirmación.
+pub fn describe_check(check: &Check) -> String {
+    match &check.kind {
+        CheckKind::Command(command) => format!("    $ {}", command),
+        CheckKind::MissingManifest(_) | CheckKind::StaticLinks => format!("    {}", check.name),
+    }
+}
+
+/// Resultado de run_checks para el modelo: qué pasa, qué falla y la salida literal de los fallos.
+pub fn format_results_for_model(results: &[CheckResult]) -> String {
+    let mut text = String::new();
+    for r in results {
+        text.push_str(&format!("{} {}\n", if r.passed { "PASA" } else { "FALLA" }, r.name));
+    }
+    let failures = failure_digest(results);
+    if failures.is_empty() {
+        text.push_str("\nTodas las comprobaciones pasan.");
+    } else {
+        let tail: String = failures.chars().rev().take(5_000).collect::<Vec<_>>().into_iter().rev().collect();
+        text.push_str(&format!("\nSalida de lo que falla:\n{}", tail));
+    }
+    text
+}
+
 /// Comprobaciones estándar según el tipo de proyecto.
 pub fn detect_checks(root: &Path) -> Vec<Check> {
-    let mut checks = Vec::new();
+    let mut checks = missing_manifests(root);
     let command = |name: &str, cmd: String| Check { name: name.to_string(), kind: CheckKind::Command(cmd) };
 
     if let Some(dir) = find_manifest(root, "package.json") {
@@ -162,6 +211,7 @@ pub async fn run_checks(workspace: &Workspace, checks: &[Check]) -> Vec<CheckRes
                 let problems = missing_static_references(workspace.root());
                 CheckResult { name: check.name.clone(), passed: problems.is_empty(), output: problems.join("\n") }
             }
+            CheckKind::MissingManifest(explanation) => CheckResult { name: check.name.clone(), passed: false, output: explanation.clone() },
             CheckKind::Command(command) => {
                 let mut command = command.clone();
                 // Sin pytest instalado, los tests se ejecutan con unittest (biblioteca estándar)
@@ -190,6 +240,15 @@ pub async fn run_checks(workspace: &Workspace, checks: &[Check]) -> Vec<CheckRes
         }
     }
     results
+}
+
+/// Comandos que crean proyectos nuevos: los agentes de verificación trabajan sobre el proyecto
+/// existente (en una prueba real, el agente de pruebas intentó crear una app React desde cero).
+pub fn project_generator(command: &str) -> Option<&'static str> {
+    let pattern = Regex::new(r"(?i)\b(create-react-app|create-next-app|(npm|yarn|pnpm|bun)\s+(create|init)|npx\s+create-|cargo\s+(new|init)|django-admin\s+startproject|rails\s+new|go\s+mod\s+init)\b").unwrap();
+    pattern.is_match(command).then_some(
+        "Los agentes de verificación no crean proyectos nuevos: trabajan sobre el proyecto existente. \
+         Si falta la estructura del proyecto (package.json, Cargo.toml...), repórtalo o créala escribiendo sus archivos con write_file")
 }
 
 /// Rutas que el agente de pruebas puede escribir: solo archivos de tests. Así no "arregla" el
@@ -242,7 +301,7 @@ pub struct VerificationOutcome {
 fn verification_briefing(description: &str, files: &str, checks: &[Check], cycle: usize, last_fix: Option<&str>) -> String {
     let planned: Vec<String> = checks.iter().map(|c| match &c.kind {
         CheckKind::Command(cmd) => format!("- {}: {}", c.name, cmd),
-        CheckKind::StaticLinks => format!("- {}", c.name),
+        CheckKind::StaticLinks | CheckKind::MissingManifest(_) => format!("- {}", c.name),
     }).collect();
     let checks_text = if planned.is_empty() { "(no se detectó ningún tipo de proyecto conocido)".to_string() } else { planned.join("\n") };
     let focus = match last_fix {
@@ -299,7 +358,9 @@ pub async fn verify_project(
             let model = agent.model.as_deref().unwrap_or(default_model);
             println!("{}", format!("🧪 {} ({})", agent.name, model).bright_green());
             let briefing = verification_briefing(description, &files, &checks, cycle, last_fix.as_deref());
-            let tests_workspace = Workspace::new(workspace.root())?.with_write_guard(is_test_path, TESTS_ONLY_MESSAGE);
+            let tests_workspace = Workspace::new(workspace.root())?
+                .with_write_guard(is_test_path, TESTS_ONLY_MESSAGE)
+                .with_command_guard(project_generator);
             match agent.run(client, model, &tests_workspace, &briefing, config.vision.as_ref(), approver, log_file).await {
                 Ok(report) => {
                     println!("{}", report.trim().bright_white());
@@ -316,10 +377,7 @@ pub async fn verify_project(
         let mut results = Vec::new();
         if !checks.is_empty() {
             if !approved_checks {
-                let list: Vec<String> = checks.iter().map(|c| match &c.kind {
-                    CheckKind::Command(cmd) => format!("    $ {}", cmd),
-                    CheckKind::StaticLinks => format!("    {}", c.name),
-                }).collect();
+                let list: Vec<String> = checks.iter().map(describe_check).collect();
                 approved_checks = approver.approve(&format!("Verificación: ejecutar las comprobaciones del proyecto\n{}", list.join("\n")));
                 if !approved_checks {
                     outcome.status = VerificationStatus::Skipped;
@@ -358,7 +416,8 @@ pub async fn verify_project(
         let model = fixer.model.as_deref().unwrap_or(default_model);
         println!("\n{}", format!("🛠️  {} ({})", fixer.name, model).bright_green());
         let briefing = fixer_briefing(description, &files, &digest, &tests_report, cycle, settings.max_cycles);
-        match fixer.run(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file).await {
+        let fixer_workspace = Workspace::new(workspace.root())?.with_command_guard(project_generator);
+        match fixer.run(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file).await {
             Ok(summary) => {
                 println!("{}", summary.trim().bright_white());
                 last_fix = Some(summary);
@@ -388,7 +447,7 @@ mod tests {
     }
 
     fn commands(checks: &[Check]) -> Vec<String> {
-        checks.iter().map(|c| match &c.kind { CheckKind::Command(cmd) => cmd.clone(), CheckKind::StaticLinks => "enlaces".into() }).collect()
+        checks.iter().map(|c| match &c.kind { CheckKind::Command(cmd) => cmd.clone(), CheckKind::StaticLinks => "enlaces".into(), CheckKind::MissingManifest(_) => "falta manifiesto".into() }).collect()
     }
 
     #[test]
@@ -440,6 +499,29 @@ mod tests {
         assert_eq!(commands(&detect_checks(&web)), vec!["enlaces"]);
         assert!(detect_checks(&project("vacio", &[("notas.md", "hola")])).is_empty());
         for d in [rust, python, web] { let _ = std::fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn source_without_manifest_fails_with_an_explanation() {
+        let react = project("no_manifest", &[("src/App.jsx", "export default 1"), ("src/types.d.ts", "")]);
+        let checks = detect_checks(&react);
+        assert!(matches!(&checks[0].kind, CheckKind::MissingManifest(text) if text.contains("package.json")), "{:?}", checks);
+        let rust = project("no_cargo", &[("src/main.rs", "fn main(){}")]);
+        assert!(detect_checks(&rust).iter().any(|c| c.name.contains("Cargo.toml")));
+        let only_types = project("only_types", &[("types.d.ts", ""), ("index.html", "<html></html>")]);
+        assert!(!detect_checks(&only_types).iter().any(|c| matches!(c.kind, CheckKind::MissingManifest(_))));
+        let complete = project("with_cargo", &[("Cargo.toml", "[package]"), ("src/main.rs", "fn main(){}")]);
+        assert!(!detect_checks(&complete).iter().any(|c| matches!(c.kind, CheckKind::MissingManifest(_))));
+    }
+
+    #[test]
+    fn verification_agents_may_not_generate_projects() {
+        for command in ["npx create-react-app@latest .", "npm create vite@latest app", "npm init -y", "cargo new sync", "yarn create next-app"] {
+            assert!(project_generator(command).is_some(), "{}", command);
+        }
+        for command in ["npm install", "cargo test", "npm run build", "cargo run -- --help"] {
+            assert!(project_generator(command).is_none(), "{}", command);
+        }
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub struct Workspace {
     root: PathBuf,
     /// Si está definido, solo se pueden escribir las rutas que acepta (con el mensaje de rechazo)
     write_guard: Option<(fn(&str) -> bool, &'static str)>,
+    /// Si está definido, devuelve el motivo para rechazar un comando (además de los bloqueos generales)
+    command_guard: Option<fn(&str) -> Option<&'static str>>,
 }
 
 impl Workspace {
@@ -32,7 +34,50 @@ impl Workspace {
         let root = root.into();
         fs::create_dir_all(&root)
             .with_context(|| format!("No se pudo crear el workspace {}", root.display()))?;
-        Ok(Self { root: root.canonicalize()?, write_guard: None })
+        Ok(Self { root: root.canonicalize()?, write_guard: None, command_guard: None })
+    }
+
+    /// Rechaza ciertos comandos (p. ej. los agentes de verificación no crean proyectos nuevos).
+    pub fn with_command_guard(mut self, guard: fn(&str) -> Option<&'static str>) -> Self {
+        self.command_guard = Some(guard);
+        self
+    }
+
+    fn check_write_allowed(&self, path: &str) -> Result<()> {
+        if let Some((allowed, message)) = self.write_guard {
+            if !allowed(path) {
+                bail!("{} ('{}')", message, path);
+            }
+        }
+        Ok(())
+    }
+
+    /// edit_file: sustituye un texto exacto por otro. Sin expresiones regulares ni escapes, así los
+    /// modelos pequeños no tienen que reescribir el archivo entero (y no pierden líneas al hacerlo).
+    fn edit_file(&self, relative: &str, old: &str, new: &str, replace_all: bool, approver: &mut dyn Approver) -> Result<String> {
+        self.check_write_allowed(relative)?;
+        let path = self.resolve(relative)?;
+        let content = fs::read_to_string(&path).with_context(|| format!("No se pudo leer '{}' (para crear un archivo usa write_file)", relative))?;
+        if old.is_empty() {
+            bail!("old_string está vacío: indica el texto exacto que quieres sustituir");
+        }
+        let count = content.matches(old).count();
+        if count == 0 {
+            bail!("No se encontró old_string en '{}'. Lee el archivo con read_file y copia el texto exacto, con los mismos espacios y saltos de línea", relative);
+        }
+        if count > 1 && !replace_all {
+            bail!("old_string aparece {} veces en '{}'. Incluye más líneas de contexto para que sea único, o usa replace_all=true", count, relative);
+        }
+        let updated = if replace_all { content.replace(old, new) } else { content.replacen(old, new, 1) };
+        let diff = format!("{}\n{}",
+            old.lines().map(|l| format!("    - {}", l)).collect::<Vec<_>>().join("\n"),
+            new.lines().map(|l| format!("    + {}", l)).collect::<Vec<_>>().join("\n"));
+        if !approver.approve(&format!("Editar '{}' ({} {}):\n{}", relative, count.min(if replace_all { count } else { 1 }),
+            if replace_all && count > 1 { "reemplazos" } else { "reemplazo" }, diff)) {
+            bail!("El usuario rechazó editar '{}'", relative);
+        }
+        fs::write(&path, updated)?;
+        Ok(format!("Archivo '{}' editado ({} reemplazo(s)):\n{}", relative, if replace_all { count } else { 1 }, diff))
     }
 
     /// Restringe qué archivos se pueden escribir (p. ej. el agente de pruebas solo escribe tests).
@@ -169,13 +214,29 @@ impl Workspace {
         match name {
             "list_files" => self.list_files(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
             "read_file" => self.read_file(arg("path")?),
+            "edit_file" => {
+                let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.edit_file(arg("path")?, arg("old_string")?, arg("new_string")?, replace_all, approver)
+            }
+            "run_checks" => {
+                let relative = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                let dir = self.resolve(relative)?;
+                let project = Workspace::new(&dir)?;
+                let checks = crate::verify::detect_checks(&dir);
+                if checks.is_empty() {
+                    return Ok(format!("No se reconoce ningún tipo de proyecto en '{}' (Cargo.toml, package.json, go.mod, archivos .py o .html). \
+                                       Si es un proyecto nuevo, crea primero su estructura.", relative));
+                }
+                let list: Vec<String> = checks.iter().map(crate::verify::describe_check).collect();
+                if !approver.approve(&format!("Ejecutar las comprobaciones del proyecto en '{}':\n{}", relative, list.join("\n"))) {
+                    bail!("El usuario rechazó ejecutar las comprobaciones");
+                }
+                let results = crate::verify::run_checks(&project, &checks).await;
+                Ok(crate::verify::format_results_for_model(&results))
+            }
             "write_file" => {
                 let (path, content) = (arg("path")?, arg("content")?);
-                if let Some((allowed, message)) = self.write_guard {
-                    if !allowed(path) {
-                        bail!("{} ('{}')", message, path);
-                    }
-                }
+                self.check_write_allowed(path)?;
                 let exists = self.resolve(path)?.exists();
                 let description = format!(
                     "{} '{}' ({} líneas):\n{}",
@@ -191,6 +252,9 @@ impl Workspace {
             }
             "run_command" => {
                 let command = arg("command")?;
+                if let Some(reason) = long_running_command(command).or_else(|| self.command_guard.and_then(|guard| guard(command))) {
+                    bail!("{}", reason);
+                }
                 if !approver.approve(&format!("Ejecutar en el workspace: {}", command)) {
                     bail!("El usuario rechazó ejecutar '{}'", command);
                 }
@@ -199,6 +263,15 @@ impl Workspace {
             _ => bail!("Herramienta desconocida: '{}'", name),
         }
     }
+}
+
+/// Comandos que no terminan por sí solos (servidores de desarrollo, modos "watch"): agotarían el
+/// tiempo límite sin dar ningún resultado útil.
+pub fn long_running_command(command: &str) -> Option<&'static str> {
+    let pattern = regex::Regex::new(r"(?i)(^|[;&|]\s*)(npx\s+)?((npm\s+(run\s+)?(dev|start|serve|watch)|yarn\s+(dev|start|serve)|pnpm\s+(dev|start|serve)|vite\s+(dev|serve|preview)|next\s+(dev|start)|python3?\s+-m\s+http\.server|cargo\s+watch|nodemon|webpack\s+serve|ng\s+serve|flask\s+run|uvicorn|php\s+-S)\b|vite\s*($|[;&|]))").unwrap();
+    pattern.is_match(command.trim()).then_some(
+        "Ese comando inicia un servidor o un modo de vigilancia que no termina, y agotaría el tiempo límite. \
+         Para comprobar que el proyecto funciona usa el build (p. ej. npm run build, cargo build) y los tests, o la herramienta run_checks")
 }
 
 /// Definiciones de las herramientas en el formato que espera Ollama.
@@ -232,6 +305,25 @@ pub fn definitions() -> Vec<Value> {
                 "content": { "type": "string", "description": "Contenido completo del archivo" },
             }),
             &["path", "content"],
+        ),
+        tool(
+            "edit_file",
+            "Edita un archivo existente sustituyendo un texto EXACTO por otro, sin reescribir el archivo entero. \
+             Úsalo para cambios puntuales; old_string debe copiarse tal cual del archivo (léelo antes con read_file) y aparecer una sola vez.",
+            json!({
+                "path": { "type": "string", "description": "Ruta relativa al workspace" },
+                "old_string": { "type": "string", "description": "Texto exacto que se sustituye (incluye líneas de contexto si hace falta para que sea único)" },
+                "new_string": { "type": "string", "description": "Texto nuevo" },
+                "replace_all": { "type": "boolean", "description": "true para sustituir todas las apariciones" },
+            }),
+            &["path", "old_string", "new_string"],
+        ),
+        tool(
+            "run_checks",
+            "Ejecuta las comprobaciones estándar del proyecto (instalar dependencias, compilar y tests según sea Rust, Node, Python o Go) \
+             y devuelve qué pasa y qué falla con la salida literal del error. Úsalo para verificar tu trabajo.",
+            json!({ "path": { "type": "string", "description": "Carpeta del proyecto relativa al workspace; '.' para la raíz" } }),
+            &[],
         ),
         tool(
             "run_command",
@@ -277,9 +369,9 @@ pub fn definitions() -> Vec<Value> {
 
 /// Herramienta de revisión visual; la ejecuta el agente porque necesita un modelo con visión.
 pub const REVIEW_TOOL: &str = "review_visual";
-pub const TOOL_NAMES: [&str; 11] = [
-    "list_files", "read_file", "write_file", "run_command", REVIEW_TOOL, WEB_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_LIBRARY_TOOL,
-    ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, RUN_SKILL_SCRIPT_TOOL,
+pub const TOOL_NAMES: [&str; 13] = [
+    "list_files", "read_file", "write_file", "edit_file", "run_command", "run_checks", REVIEW_TOOL, WEB_SEARCH_TOOL,
+    READ_WEBPAGE_TOOL, SEARCH_LIBRARY_TOOL, ACTIVATE_SKILL_TOOL, READ_SKILL_FILE_TOOL, RUN_SKILL_SCRIPT_TOOL,
 ];
 
 pub fn is_known_tool(name: &str) -> bool {
@@ -323,6 +415,46 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ws_test_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Workspace::new(dir).unwrap()
+    }
+
+    #[tokio::test]
+    async fn edit_file_replaces_exact_text() {
+        let ws = workspace("edit");
+        ws.write_file("src/lib.rs", "fn a() -> i32 { 1 }\nfn b() -> i32 { 1 }\n").unwrap();
+        let edit = |old: &str, new: &str, all: bool| json!({ "path": "src/lib.rs", "old_string": old, "new_string": new, "replace_all": all });
+        // Ambiguo sin replace_all, inexistente, y rechazado por el usuario: el archivo no cambia
+        assert!(ws.execute("edit_file", &edit("{ 1 }", "{ 2 }", false), &mut Always(true)).await.contains("2 veces"));
+        assert!(ws.execute("edit_file", &edit("fn c()", "fn d()", false), &mut Always(true)).await.contains("No se encontró"));
+        assert!(ws.execute("edit_file", &edit("fn a()", "fn z()", false), &mut Always(false)).await.starts_with("Error"));
+        assert!(ws.read_file("src/lib.rs").unwrap().contains("fn a()"));
+
+        let out = ws.execute("edit_file", &edit("fn a() -> i32 { 1 }", "fn a() -> i32 { 3 }", false), &mut Always(true)).await;
+        assert!(out.contains("+ fn a() -> i32 { 3 }"), "{}", out);
+        ws.execute("edit_file", &edit("i32", "u8", true), &mut Always(true)).await;
+        let content = fs::read_to_string(ws.resolve("src/lib.rs").unwrap()).unwrap();
+        assert_eq!(content, "fn a() -> u8 { 3 }\nfn b() -> u8 { 1 }\n");
+
+        let guarded = Workspace::new(ws.root()).unwrap().with_write_guard(|p| p.starts_with("tests/"), "Solo tests");
+        assert!(guarded.execute("edit_file", &edit("fn b", "fn c", false), &mut Always(true)).await.contains("Solo tests"));
+    }
+
+    #[test]
+    fn detects_commands_that_never_finish() {
+        for command in ["npm run dev", "npm start", "cd web && npm run dev", "npx vite", "vite", "vite && echo", "next dev",
+                        "python3 -m http.server 8000", "cargo watch -x run", "nodemon index.js"] {
+            assert!(long_running_command(command).is_some(), "{}", command);
+        }
+        for command in ["npm run build", "npm test", "npx vite build", "vite build", "npm create vite", "cargo run -- a b", "cargo test", "npm install"] {
+            assert!(long_running_command(command).is_none(), "{}", command);
+        }
+    }
+
+    #[tokio::test]
+    async fn command_guards_refuse_before_asking() {
+        let ws = workspace("guard").with_command_guard(|c| c.contains("create").then_some("No generes proyectos"));
+        assert!(ws.execute("run_command", &json!({ "command": "npm run dev" }), &mut Always(true)).await.contains("servidor"));
+        assert!(ws.execute("run_command", &json!({ "command": "npm create vite" }), &mut Always(true)).await.contains("No generes"));
+        assert!(ws.execute("run_command", &json!({ "command": "echo hola" }), &mut Always(true)).await.contains("hola"));
     }
 
     #[test]

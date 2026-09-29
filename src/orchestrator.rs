@@ -23,6 +23,10 @@ Reglas:
 - Ordena las tareas para que lo que otras necesitan se haga antes: normalmente textos y diseño van antes que el código que los usa.
 - Cuando una tarea dependa de otra, indica en qué archivos encontrará ese trabajo previo y cómo usarlo
   (p. ej. 'muestra el logo con <img src=assets/logo.svg>', 'usa las clases y variables de assets/styles.css').
+- En un proyecto de código nuevo que use un lenguaje con archivo de proyecto o un framework (Rust, React, Vue, Node, Go...), \
+la primera tarea de código crea la estructura mínima escribiendo sus archivos: Cargo.toml y src/main.rs; o package.json con \
+dependencias y scripts build y test, index.html y el punto de entrada (p. ej. src/main.jsx); o go.mod. Nunca con generadores \
+interactivos (create-react-app, npm create, cargo new).
 - Mantén el proyecto pequeño y realizable; no añadas tareas que el usuario no pidió.
 - 'carpeta' es un nombre corto para la carpeta del proyecto, en minúsculas y con guiones (p. ej. landing-recetas).
 - Escribe las tareas en español.";

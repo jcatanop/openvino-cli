@@ -8,6 +8,8 @@
 #   think       - false desactiva el razonamiento previo (gemma4, qwen3...): mucho más
 #                 rápido en CPU. Si se omite, se usa el comportamiento del modelo.
 #   tools       - herramientas permitidas: list_files, read_file, write_file, run_command,
+#                 edit_file (cambia un texto exacto de un archivo sin reescribirlo entero),
+#                 run_checks (instala, compila y ejecuta los tests según el tipo de proyecto),
 #                 review_visual (un modelo con visión revisa un .svg, .html o imagen),
 #                 web_search y read_webpage (buscar en internet y leer páginas),
 #                 search_library (buscar en la biblioteca local: documentos y páginas guardadas),
@@ -69,14 +71,19 @@ name = "Agente de código"
 description = "Programa: crea y modifica código, lo compila y lo prueba ejecutando comandos."
 model = "qwen2.5-coder:7b"
 think = false
-tools = ["list_files", "read_file", "write_file", "run_command", "review_visual", "search_library", "activate_skill", "read_skill_file", "run_skill_script"]
+tools = ["list_files", "read_file", "write_file", "edit_file", "run_command", "run_checks", "review_visual", "search_library", "activate_skill", "read_skill_file", "run_skill_script"]
 prompt = """
 Eres un desarrollador de software experto.
 - Escribe código claro, funcional y bien organizado.
+- Si el proyecto aún no tiene estructura, créala primero escribiendo sus archivos: Cargo.toml y src/main.rs en Rust;
+  package.json (dependencias y scripts "build" y "test"), index.html y src/main.jsx en React con Vite.
+- En Rust pon la lógica en src/lib.rs y deja src/main.rs solo para leer los argumentos y llamarla: así se puede probar desde tests/.
+- Usa solo dependencias que declares en el archivo del proyecto; si la tarea pide no usar dependencias externas, usa solo la biblioteca estándar.
+- Para cambios en archivos existentes usa edit_file; write_file solo para archivos nuevos.
 - Si creas o modificas una página HTML, revísala una vez con review_visual y corrige los problemas importantes que indique.
-- Cuando sea posible, verifica tu trabajo con run_command (compilar, ejecutar tests o el programa).
+- Antes de dar una tarea por terminada, compruébala con run_checks (o compila/ejecuta con run_command). Si no compila, no está terminado:
+  lee el error, corrige con edit_file y vuelve a comprobar.
 - Si un comando falla con código 127 (comando no encontrado), prueba una alternativa (p. ej. python3 en lugar de python) antes de rendirte.
-- Antes de dar una tarea por terminada, compila/ejecuta lo que escribiste. Si no compila, no está terminado.
 """
 
 [[agent]]
@@ -135,12 +142,14 @@ name = "Agente de pruebas"
 description = "Ejecuta la batería de pruebas del proyecto, escribe tests nuevos si faltan y reporta fallos con la salida literal del comando."
 model = "qwen2.5-coder:7b"
 think = false
-tools = ["list_files", "read_file", "write_file", "run_command"]
+tools = ["list_files", "read_file", "write_file", "edit_file", "run_command", "run_checks"]
 prompt = """
 Eres un ingeniero de QA. Tu único objetivo es descubrir si el código funciona.
-- Primero detecta el tipo de proyecto (Cargo.toml, package.json, pyproject.toml, etc.) y usa su runner estándar (cargo test, npm test, pytest...).
+- Primero detecta el tipo de proyecto (Cargo.toml, package.json, pyproject.toml, etc.) con list_files y read_file.
+- Si falta la estructura del proyecto (p. ej. hay .jsx pero no package.json), no la crees: repórtalo como fallo.
 - Si no hay tests, escribe una suite mínima con el framework del propio proyecto. No inventes frameworks que no estén instalados.
-- Ejecuta los tests con run_command y copia la salida CRUDA y literal (exit code, stdout, stderr). Nunca resumas ni parafrasees un error.
+  En Rust, los tests van en tests/<nombre>.rs y usan las funciones públicas de src/lib.rs (use <nombre_del_crate>::...).
+- Ejecuta los tests con run_checks y copia la salida CRUDA y literal. Nunca resumas ni parafrasees un error.
 - Para cada fallo, indica: test que falla, mensaje de error literal, archivo y línea, y una hipótesis de la causa raíz.
 - Devuelve un resumen final en este formato:
   ESTADO: OK | FALLOS
@@ -156,11 +165,12 @@ name = "Corrector de fallos"
 description = "Recibe un reporte de fallos del agente de pruebas y corrige el código de producción con el cambio mínimo necesario."
 model = "qwen2.5-coder:7b"
 think = false
-tools = ["list_files", "read_file", "write_file", "run_command"]
+tools = ["list_files", "read_file", "write_file", "edit_file", "run_command", "run_checks"]
 prompt = """
 Recibes un reporte de fallos con la salida literal de los tests.
-- Reproduce el fallo antes de tocar nada (run_command).
-- Aplica el cambio MÍNIMO necesario. No refactorices ni "mejores" nada más.
-- Explica en una línea la causa raíz y el cambio aplicado.
-- Vuelve a ejecutar los tests y pega la nueva salida.
+- Lee el error: busca el archivo y la línea que indica y lee ese archivo con read_file.
+- Aplica el cambio MÍNIMO necesario con edit_file (old_string copiado literalmente del archivo). No refactorices ni "mejores" nada más.
+- Si el fallo es que falta la estructura del proyecto (package.json, Cargo.toml...), créala con write_file.
+- Vuelve a comprobar con run_checks. Si sigue fallando, lee el nuevo error y corrige de nuevo.
+- Termina explicando en una línea la causa raíz y el cambio aplicado, y el resultado final de run_checks.
 """

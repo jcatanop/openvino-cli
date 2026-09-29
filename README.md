@@ -598,12 +598,12 @@ Agentes incluidos por defecto:
 
 | id | Rol | Herramientas |
 |---|---|---|
-| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `run_command`, `review_visual`, `search_library`, `activate_skill`, `read_skill_file`, `run_skill_script` |
+| `codigo` | Programa, compila y prueba | `list_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `run_checks`, `review_visual`, `search_library`, `activate_skill`, `read_skill_file`, `run_skill_script` |
 | `textos` | Redacta contenidos | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage`, `search_library`, `activate_skill`, `read_skill_file` |
 | `diseno` | Diseño gráfico como código: SVG, paletas y CSS | `list_files`, `read_file`, `write_file`, `review_visual`, `search_library`, `activate_skill`, `read_skill_file` |
 | `datos` | Analiza datos escribiendo y ejecutando Python (lo usa `/data`) | `list_files`, `read_file`, `write_file`, `run_command` |
-| `tests` | Escribe y ejecuta las pruebas del proyecto (verificación de `/project`) | `list_files`, `read_file`, `write_file`, `run_command` |
-| `fixer` | Corrige los fallos que encuentran las pruebas (verificación de `/project`) | `list_files`, `read_file`, `write_file`, `run_command` |
+| `tests` | Escribe y ejecuta las pruebas del proyecto (verificación de `/project`) | `list_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `run_checks` |
+| `fixer` | Corrige los fallos que encuentran las pruebas (verificación de `/project`) | `list_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `run_checks` |
 
 Herramientas disponibles:
 
@@ -612,7 +612,9 @@ Herramientas disponibles:
 | `list_files` | Lista los archivos de una carpeta del workspace |
 | `read_file` | Lee un archivo de texto |
 | `write_file` | Crea o reemplaza un archivo **(pide confirmación)** |
+| `edit_file` | Sustituye un texto exacto de un archivo por otro, sin reescribirlo entero; falla si el texto no aparece o aparece varias veces (salvo con `replace_all`). Muestra el cambio **(pide confirmación)** |
 | `run_command` | Ejecuta un comando de shell en el workspace, con un límite de 5 minutos **(pide confirmación)** |
+| `run_checks` | Ejecuta las mismas comprobaciones que la verificación de `/project` (instalar, compilar, tests) en una carpeta del proyecto y devuelve qué falla con el error literal **(pide confirmación)** |
 | `review_visual` | Convierte un `.svg` o `.html` en imagen y un modelo con visión la revisa; el agente recibe sus observaciones y corrige. Máximo 2 revisiones por archivo |
 | `web_search` | Busca en internet (DuckDuckGo) y devuelve títulos, URLs y resúmenes |
 | `read_webpage` | Lee el texto de una página web pública; si ya está en la biblioteca usa la copia guardada |
@@ -620,6 +622,11 @@ Herramientas disponibles:
 | `activate_skill` | Activa un skill y devuelve sus instrucciones |
 | `read_skill_file` | Lee un archivo de un skill (solo dentro de su carpeta) |
 | `run_skill_script` | Ejecuta un script de un skill **(pide confirmación)** |
+
+Límites de `run_command`, aplicados por el programa (no dependen de que el modelo obedezca):
+
+- **Comandos que no terminan:** se rechazan los servidores de desarrollo y modos de vigilancia (`npm run dev`, `npm start`, `vite`, `next dev`, `python -m http.server`, `cargo watch`, `nodemon`...), que solo agotarían el tiempo límite. Para comprobar un proyecto se usa el build y los tests.
+- **Repetir un comando que falló:** si un comando falla, el agente no puede repetirlo idéntico hasta que cambie algún archivo (`write_file` o `edit_file`); si agotó el tiempo límite, no puede repetirlo en toda la tarea.
 
 Ejemplos:
 
@@ -674,6 +681,8 @@ Que los agentes terminen sus tareas no significa que el resultado funcione. Por 
    | `go.mod` | `go build ./...`, `go test ./...` |
    | Web estática (HTML sin `package.json`) | que existan todos los archivos locales enlazados con `src` y `href` |
 
+   Si hay código sin el archivo que define el proyecto (`.jsx`/`.tsx`/`.ts` sin `package.json`, `.rs` sin `Cargo.toml`, `.go` sin `go.mod`), la comprobación falla con "falta package.json" y una explicación de lo que hay que crear, para que el corrector lo haga. Por la misma razón, el planificador pide que la primera tarea de código de un proyecto nuevo cree esa estructura escribiendo sus archivos, no con generadores como `create-react-app`.
+
 3. **Corrección:** si algo falla, el agente `fixer` recibe la **salida literal** del comando que falló (el final, donde aparece el error) y el reporte de pruebas, y aplica la corrección mínima. Después empieza el siguiente ciclo.
 
 El resultado aparece en el informe del proyecto:
@@ -695,6 +704,7 @@ El resultado aparece en el informe del proyecto:
 - Las comprobaciones piden confirmación una vez (con `t` quedan aprobadas junto con el resto del proyecto). `npm install` descarga dependencias de internet.
 - También se verifica al continuar un proyecto (`/project <carpeta>: <cambios>`).
 - El planificador no asigna tareas a los agentes `tests` y `fixer`: actúan solo en la verificación.
+- Los agentes de verificación trabajan sobre el proyecto existente: no pueden ejecutar generadores de proyectos (`create-react-app`, `npm create`, `npm init`, `cargo new`...). El agente `tests` solo puede escribir archivos de tests.
 
 Se configura en `agents.toml`:
 
