@@ -18,6 +18,8 @@ use crate::chat_log;
 const MAX_STEPS: usize = 25;
 /// Cada revisión visual tarda 1-2 minutos en CPU y los modelos pequeños tienden a revisar sin fin
 const MAX_REVIEWS_PER_FILE: usize = 2;
+/// Veces seguidas que se le pide al modelo que repita una llamada mal formada
+const MAX_MALFORMED_REPLIES: usize = 2;
 pub const AGENTS_FILE: &str = "./agents.toml";
 /// Configuración por defecto, usada si no existe agents.toml
 pub(crate) const DEFAULT_AGENTS: &str = include_str!("../agents.toml");
@@ -274,6 +276,8 @@ impl Agent {
         // Comandos que ya fallaron: repetirlos igual solo gasta tiempo. Tras cambiar un archivo se pueden
         // repetir (el fallo puede estar corregido), salvo los que agotaron el tiempo límite.
         let mut failed_commands: HashSet<String> = HashSet::new();
+        // Respuestas seguidas con una llamada mal formada: si el modelo no consigue corregirla, se abandona
+        let mut malformed_replies = 0;
         let mut timed_out_commands: HashSet<String> = HashSet::new();
         let scraper = WebScraper::new();
 
@@ -290,6 +294,11 @@ impl Agent {
                 // Una llamada escrita como texto pero mal formada no es la respuesta final: se le
                 // devuelve el error al modelo para que la repita bien, en lugar de dar la tarea por hecha
                 if let Some(tool) = attempted_tool_call(&reply.content) {
+                    malformed_replies += 1;
+                    if malformed_replies > MAX_MALFORMED_REPLIES {
+                        bail!("El modelo no consigue escribir una llamada válida a '{}' (lo intentó {} veces). Puede que la \
+                               respuesta sea demasiado larga: prueba a dividir la tarea en partes más pequeñas.", tool, malformed_replies);
+                    }
                     println!("{}", format!("   ↳ Llamada a '{}' con JSON no válido; se pide al modelo que la repita", tool).bright_black());
                     messages.push(reply);
                     messages.push(AgentMessage::new("user", &format!(
@@ -304,6 +313,7 @@ impl Agent {
                 println!("{}", reply.content.trim().bright_blue());
             }
 
+            malformed_replies = 0;
             let calls = reply.tool_calls.clone();
             messages.push(reply);
             for call in calls {

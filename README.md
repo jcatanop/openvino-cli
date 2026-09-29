@@ -841,6 +841,8 @@ Cada prueba se ejecuta una sola vez, así que los resultados sirven para descart
 
 Medidas en un equipo sin GPU dedicada, con 8 núcleos y 24 GB de RAM.
 
+**Contexto de los agentes.** Si no se indica, Ollama carga los modelos con un contexto de 4096 tokens. El prompt de un agente (instrucciones, herramientas, la tarea y los archivos que lee) no cabe: Ollama recorta el principio, que es donde están las instrucciones, y corta la respuesta al llenarse (una llamada a `write_file` queda a medias). Por eso los agentes, el análisis y la planificación piden 16 384 tokens, o el máximo del modelo si es menor. El valor es fijo por modelo, así Ollama no recarga el modelo entre pasos. Con 16 384 tokens, la memoria extra es de ~1 GB para `qwen2.5-coder:7b` y ~2 GB para `llama3.1:8b`.
+
 **Tiempo por paso de un agente** (modelo ya cargado, respuesta corta):
 
 | Modelo | Tiempo |

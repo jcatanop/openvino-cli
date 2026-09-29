@@ -166,9 +166,17 @@ fn parse_chat_models(json: &serde_json::Value) -> Vec<ModelInfo> {
     models
 }
 
+/// Contexto (num_ctx) para agentes y planificación. Sin indicarlo, Ollama carga los modelos con
+/// 4096 tokens: el prompt de un agente (reglas, herramientas, archivos leídos) no cabe, Ollama recorta
+/// su principio (las instrucciones) y corta la respuesta al llenarse. Es fijo por modelo para que
+/// Ollama no recargue el modelo ni pierda la caché del prompt entre pasos.
+pub const AGENT_CONTEXT_TOKENS: u64 = 16_384;
+
 pub struct OllamaClient {
     client: Client,
     api_url: String,
+    /// Contexto máximo de cada modelo (de /api/show), para no pedir más del que admite
+    context_limits: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl OllamaClient {
@@ -176,7 +184,31 @@ impl OllamaClient {
         Self {
             client: Client::new(),
             api_url: "http://localhost:11434/api/chat".to_string(),
+            context_limits: Default::default(),
         }
+    }
+
+    /// Contexto para las llamadas de agentes: AGENT_CONTEXT_TOKENS, sin superar el máximo del modelo.
+    async fn agent_context(&self, model: &str) -> u64 {
+        if let Some(limit) = self.context_limits.lock().ok().and_then(|m| m.get(model).copied()) {
+            return limit;
+        }
+        let max = self.model_context_length(model).await.unwrap_or(AGENT_CONTEXT_TOKENS);
+        let limit = max.min(AGENT_CONTEXT_TOKENS);
+        if let Ok(mut limits) = self.context_limits.lock() {
+            limits.insert(model.to_string(), limit);
+        }
+        limit
+    }
+
+    /// Contexto máximo con el que se entrenó el modelo (model_info.<arquitectura>.context_length).
+    async fn model_context_length(&self, model: &str) -> Option<u64> {
+        let response = self.client.post("http://localhost:11434/api/show")
+            .json(&serde_json::json!({ "model": model })).send().await.ok()?;
+        let info: serde_json::Value = response.json().await.ok()?;
+        info.get("model_info")?.as_object()?.iter()
+            .find(|(key, _)| key.ends_with(".context_length"))
+            .and_then(|(_, value)| value.as_u64())
     }
 
     /// Envía una conversación en streaming. `on_text` recibe cada fragmento de texto a medida
@@ -288,6 +320,7 @@ impl OllamaClient {
         if let Some(format) = format {
             body["format"] = format.clone();
         }
+        body["options"] = serde_json::json!({ "num_ctx": self.agent_context(model).await });
         let response = self.client.post(&self.api_url).json(&body).send().await?;
         let status = response.status();
         let text = response.text().await?;
