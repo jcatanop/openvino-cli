@@ -27,7 +27,11 @@ Reglas:
 la primera tarea de código crea la estructura mínima escribiendo sus archivos: Cargo.toml y src/main.rs; o package.json con \
 dependencias y scripts build y test, index.html y el punto de entrada (p. ej. src/main.jsx); o go.mod. Nunca con generadores \
 interactivos (create-react-app, npm create, cargo new).
-- Mantén el proyecto pequeño y realizable; no añadas tareas que el usuario no pidió.
+- Mantén el proyecto pequeño y realizable; no añadas tareas que el usuario no pidió. Una aplicación de línea de comandos, \
+un script o una biblioteca no necesitan logotipo, estilos ni textos de marketing: no crees tareas de diseño ni de textos para \
+ellos salvo que el usuario las pida.
+- Si el usuario pide tests, inclúyelos en la tarea de código que implementa la lógica (la lógica y sus tests en la misma tarea).
+- Escribe los nombres de archivo exactamente como los exige la herramienta (p. ej. Cargo.toml, con C mayúscula).
 - 'carpeta' es un nombre corto para la carpeta del proyecto, en minúsculas y con guiones (p. ej. landing-recetas).
 - Escribe las tareas en español.";
 

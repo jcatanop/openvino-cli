@@ -202,6 +202,20 @@ pub fn missing_static_references(root: &Path) -> Vec<String> {
 }
 
 /// Ejecuta las comprobaciones en la carpeta del proyecto.
+const NO_TESTS_MESSAGE: &str = "\nNo se ejecutó ningún test. Escribe tests que comprueben el comportamiento pedido \
+(en Rust: un módulo #[cfg(test)] en src/lib.rs o archivos en tests/ que usen las funciones públicas de src/lib.rs).";
+
+/// La salida de un runner de tests indica que no había ningún test (cargo test, go test, unittest).
+fn ran_no_tests(output: &str) -> bool {
+    let counted = Regex::new(r"test result: \w+\. (\d+) passed; (\d+) failed").unwrap();
+    let totals: Vec<u64> = counted.captures_iter(output).map(|c| c[1].parse::<u64>().unwrap_or(0) + c[2].parse::<u64>().unwrap_or(0)).collect();
+    if !totals.is_empty() {
+        return totals.iter().sum::<u64>() == 0;
+    }
+    let go_without_tests = output.contains("[no test files]") && !output.lines().any(|l| l.starts_with("ok "));
+    go_without_tests || output.contains("Ran 0 tests")
+}
+
 pub async fn run_checks(workspace: &Workspace, checks: &[Check]) -> Vec<CheckResult> {
     let mut results = Vec::new();
     for check in checks {
@@ -221,11 +235,16 @@ pub async fn run_checks(workspace: &Workspace, checks: &[Check]) -> Vec<CheckRes
                 }
                 println!("{}", format!("   $ {}", command).bright_black());
                 match workspace.run_check(&command, CHECK_TIMEOUT, CHECK_OUTPUT_CHARS).await {
-                    Ok((code, output)) => CheckResult {
-                        name: check.name.clone(),
-                        passed: code == Some(0),
-                        output: format!("$ {}\n(código de salida: {})\n{}", command, code.map_or("desconocido".into(), |c| c.to_string()), output),
-                    },
+                    Ok((code, output)) => {
+                        // Un runner sin ningún test termina bien, pero no demuestra que el programa funcione
+                        let no_tests = code == Some(0) && ran_no_tests(&output);
+                        CheckResult {
+                            name: check.name.clone(),
+                            passed: code == Some(0) && !no_tests,
+                            output: format!("$ {}\n(código de salida: {})\n{}{}", command, code.map_or("desconocido".into(), |c| c.to_string()),
+                                            output, if no_tests { NO_TESTS_MESSAGE } else { "" }),
+                        }
+                    }
                     Err(e) => CheckResult { name: check.name.clone(), passed: false, output: format!("$ {}\n{:#}", command, e) },
                 }
             }
@@ -512,6 +531,25 @@ mod tests {
         assert!(!detect_checks(&only_types).iter().any(|c| matches!(c.kind, CheckKind::MissingManifest(_))));
         let complete = project("with_cargo", &[("Cargo.toml", "[package]"), ("src/main.rs", "fn main(){}")]);
         assert!(!detect_checks(&complete).iter().any(|c| matches!(c.kind, CheckKind::MissingManifest(_))));
+    }
+
+    #[test]
+    fn a_run_without_tests_is_not_a_pass() {
+        assert!(ran_no_tests("running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed;"));
+        assert!(!ran_no_tests("running 0 tests\ntest result: ok. 0 passed; 0 failed;\nrunning 3 tests\ntest result: ok. 3 passed; 0 failed;"));
+        assert!(ran_no_tests("?   \tsync\t[no test files]"));
+        assert!(!ran_no_tests("?   \tsync/cmd\t[no test files]\nok  \tsync\t0.01s"));
+        assert!(ran_no_tests("----\nRan 0 tests in 0.000s\n\nOK"));
+        assert!(!ran_no_tests("Ran 4 tests in 0.01s\n\nOK"));
+    }
+
+    #[tokio::test]
+    async fn empty_test_suites_fail_the_check() {
+        let dir = project("empty_suite", &[]);
+        let ws = Workspace::new(&dir).unwrap();
+        let checks = [Check { name: "Tests".into(), kind: CheckKind::Command("echo 'test result: ok. 0 passed; 0 failed; 0 ignored'".into()) }];
+        let results = run_checks(&ws, &checks).await;
+        assert!(!results[0].passed && results[0].output.contains("ningún test"));
     }
 
     #[test]

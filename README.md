@@ -626,6 +626,7 @@ Herramientas disponibles:
 Límites de `run_command`, aplicados por el programa (no dependen de que el modelo obedezca):
 
 - **Comandos que no terminan:** se rechazan los servidores de desarrollo y modos de vigilancia (`npm run dev`, `npm start`, `vite`, `next dev`, `python -m http.server`, `cargo watch`, `nodemon`...), que solo agotarían el tiempo límite. Para comprobar un proyecto se usa el build y los tests.
+- **Llamadas mal formadas:** si un modelo escribe una llamada como texto con cadenas que no son JSON (`r#"..."#` de Rust o `"""..."""` de Python, habitual en modelos de código), el programa las convierte; si aun así no se puede leer, se le devuelve el error al modelo en lugar de dar la tarea por terminada.
 - **Repetir un comando que falló:** si un comando falla, el agente no puede repetirlo idéntico hasta que cambie algún archivo (`write_file` o `edit_file`); si agotó el tiempo límite, no puede repetirlo en toda la tarea.
 
 Ejemplos:
@@ -680,6 +681,8 @@ Que los agentes terminen sus tareas no significa que el resultado funcione. Por 
    | Python | sintaxis de todos los `.py`; `pytest` (o `unittest` si pytest no está instalado) si hay tests |
    | `go.mod` | `go build ./...`, `go test ./...` |
    | Web estática (HTML sin `package.json`) | que existan todos los archivos locales enlazados con `src` y `href` |
+
+   Un runner que termina bien sin haber ejecutado **ningún test** (`running 0 tests`, `[no test files]`, `Ran 0 tests`) cuenta como fallo: compilar no demuestra que el programa haga lo pedido.
 
    Si hay código sin el archivo que define el proyecto (`.jsx`/`.tsx`/`.ts` sin `package.json`, `.rs` sin `Cargo.toml`, `.go` sin `go.mod`), la comprobación falla con "falta package.json" y una explicación de lo que hay que crear, para que el corrector lo haga. Por la misma razón, el planificador pide que la primera tarea de código de un proyecto nuevo cree esa estructura escribiendo sus archivos, no con generadores como `create-react-app`.
 

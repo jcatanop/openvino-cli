@@ -271,6 +271,17 @@ impl Agent {
                 reply.tool_calls = parse_text_tool_calls(&reply.content);
             }
             if reply.tool_calls.is_empty() {
+                // Una llamada escrita como texto pero mal formada no es la respuesta final: se le
+                // devuelve el error al modelo para que la repita bien, en lugar de dar la tarea por hecha
+                if let Some(tool) = attempted_tool_call(&reply.content) {
+                    println!("{}", format!("   ↳ Llamada a '{}' con JSON no válido; se pide al modelo que la repita", tool).bright_black());
+                    messages.push(reply);
+                    messages.push(AgentMessage::new("user", &format!(
+                        "Error: tu llamada a '{}' no es JSON válido y no se ejecutó. Repítela como JSON válido: los textos van entre \
+                         comillas dobles, con los saltos de línea escritos como \\n y las comillas como \\\". No uses r#\"...\"#, \
+                         comillas triples ni comillas invertidas.", tool)));
+                    continue;
+                }
                 return Ok(reply.content);
             }
             if !reply.content.trim().is_empty() && !looks_like_json(&reply.content) {
@@ -389,10 +400,31 @@ pub(crate) fn parse_text_tool_calls(content: &str) -> Vec<ToolCall> {
         .collect()
 }
 
+/// Nombre de la herramienta si el texto parece una llamada (`"name": "write_file"`) que no se pudo leer.
+fn attempted_tool_call(content: &str) -> Option<String> {
+    let pattern = regex::Regex::new(r#""name"\s*:\s*"([a-z_]+)""#).unwrap();
+    let name = pattern.captures_iter(content).map(|c| c[1].to_string()).find(|name| tools::is_known_tool(name));
+    name
+}
+
+/// Convierte en cadenas JSON las que los modelos de código escriben a su manera: r#"..."# (Rust) y
+/// """...""" (Python). En JSON válido no pueden aparecer, porque dentro de una cadena las comillas van escapadas.
+fn repair_json_strings(text: &str) -> String {
+    let mut repaired = text.to_string();
+    for pattern in [r###"(?s)r##"(.*?)"##"###, r###"(?s)r#"(.*?)"#"###, r###"(?s)"""(.*?)""""###] {
+        let regex = regex::Regex::new(pattern).unwrap();
+        repaired = regex.replace_all(&repaired, |c: &regex::Captures| {
+            serde_json::to_string(&c[1]).unwrap_or_default()
+        }).into_owned();
+    }
+    repaired
+}
+
 /// Llamadas a herramientas en un texto que es uno o varios objetos JSON (o un arreglo de ellos).
 fn tool_calls_from_json(text: &str) -> Vec<ToolCall> {
     // Puede haber varios objetos JSON seguidos (uno por línea) o un arreglo de llamadas
-    let Ok(values) = serde_json::Deserializer::from_str(text).into_iter::<Value>().collect::<Result<Vec<_>, _>>() else {
+    let parse = |t: &str| serde_json::Deserializer::from_str(t).into_iter::<Value>().collect::<Result<Vec<_>, _>>();
+    let Ok(values) = parse(text).or_else(|_| parse(&repair_json_strings(text))) else {
         return Vec::new();
     };
     values.into_iter()
@@ -589,6 +621,28 @@ mod tests {
         let calls = parse_text_tool_calls(r##"{"name": "write_file", "parameters": {"path": "README.md", "content": "# Hola"}}"##);
         assert_eq!(calls[0].function.arguments["path"], "README.md");
     }
+    #[test]
+    fn repairs_raw_and_triple_quoted_strings() {
+        let text = "{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/main.rs\"}}\n\
+                    {\"name\": \"edit_file\", \"arguments\": {\"path\": \"src/main.rs\", \"old_string\": r#\"fn main() {\n}\"#, \
+                    \"new_string\": r#\"fn main() {\n    println!(\"$1 {}\", 2);\n}\"#}}";
+        let calls = parse_text_tool_calls(text);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].function.arguments["new_string"], "fn main() {\n    println!(\"$1 {}\", 2);\n}");
+        let python = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.py\", \"content\": \"\"\"print(\"hola\")\n\"\"\"}}";
+        assert_eq!(parse_text_tool_calls(python)[0].function.arguments["content"], "print(\"hola\")\n");
+        // Un JSON válido que contiene r#"..."# escapado no se altera
+        let valid = r###"{"name": "write_file", "arguments": {"path": "a.rs", "content": "let s = r#\"x\"#;"}}"###;
+        assert_eq!(parse_text_tool_calls(valid)[0].function.arguments["content"], "let s = r#\"x\"#;");
+    }
+
+    #[test]
+    fn detects_malformed_tool_calls() {
+        assert_eq!(attempted_tool_call("{\"name\": \"edit_file\", \"arguments\": {`roto`}}").as_deref(), Some("edit_file"));
+        assert_eq!(attempted_tool_call("He terminado: el archivo tiene \"name\": \"Ana\"."), None);
+        assert_eq!(attempted_tool_call("He creado src/main.rs."), None);
+    }
+
 
     #[test]
     fn ignores_plain_text_and_unknown_tools() {
