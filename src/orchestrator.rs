@@ -40,7 +40,8 @@ biblioteca estándar. Si el usuario pide no usar dependencias externas, lista va
 - investigar: de esas dependencias, las que conviene consultar en la documentación oficial antes de programar (versiones \
 recientes, APIs de terceros, frameworks que cambian a menudo), cada una con el motivo.
 - preguntas: como máximo 3 dudas cuya respuesta cambiaría el plan y que no se pueden decidir con un valor razonable por \
-defecto. Si la petición es clara, lista vacía. No preguntes detalles que puedas decidir tú.";
+defecto. Nunca preguntes algo que la petición ya responde; antes de incluir una pregunta, comprueba que la respuesta no \
+está en el texto. Si la petición es clara, lista vacía. No preguntes detalles que puedas decidir tú.";
 
 /// Tipos de proyecto que distingue el análisis, con las pautas de planificación de cada uno.
 const PROJECT_KINDS: [(&str, &str, &str); 8] = [
@@ -50,7 +51,8 @@ const PROJECT_KINDS: [(&str, &str, &str); 8] = [
       Con framework (React, Vue...): primero la estructura (package.json con scripts build y test, index.html, punto de entrada)."),
     ("cli", "programa de línea de comandos",
      "Solo agentes de código: sin logotipo, estilos ni textos de marketing salvo que el usuario los pida. La lógica va en un \
-      módulo o biblioteca propia (en Rust, src/lib.rs) con sus tests, y el programa principal solo lee los argumentos y la llama. \
+      módulo o biblioteca propia (en Rust, src/lib.rs, con Cargo.toml en la raíz de la carpeta) con sus tests, y el programa \
+      principal solo lee los argumentos y la llama. \
       Suele bastar con 1 o 2 tareas: estructura + lógica con tests, y la interfaz de línea de comandos."),
     ("biblioteca", "biblioteca",
      "Solo agentes de código: la API pública con su documentación en el código y sus tests. Sin diseño ni textos salvo que se \
@@ -123,13 +125,17 @@ impl Analysis {
 
     /// Temas que se investigarán antes de programar. No depende solo del modelo (uno pequeño no sabe
     /// bien lo que no sabe): en proyectos de código se investigan también todas las dependencias externas.
+    /// Y solo se investigan dependencias: un tema suelto ("bibliotecas de sincronización") en un proyecto
+    /// sin dependencias externas no aporta nada.
     pub fn research_topics(&self) -> Vec<ResearchTopic> {
+        let related = |a: &str, b: &str| { let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase()); a.contains(&b) || b.contains(&a) };
         let mut topics: Vec<ResearchTopic> = Vec::new();
+        let proposed = self.research.iter().filter(|t| self.dependencies.iter().any(|d| !d.trim().is_empty() && related(&t.topic, d))).cloned();
         let forced = CODE_KINDS.contains(&self.kind.as_str()).then_some(&self.dependencies).into_iter().flatten()
             .map(|d| ResearchTopic { topic: d.clone(), reason: "dependencia externa del proyecto".into() });
-        for topic in self.research.iter().cloned().chain(forced) {
+        for topic in proposed.chain(forced) {
             let name = topic.topic.trim().to_lowercase();
-            let duplicate = topics.iter().any(|t| { let t = t.topic.to_lowercase(); t.contains(&name) || name.contains(&t) });
+            let duplicate = topics.iter().any(|t| related(&t.topic, &name));
             if !name.is_empty() && !duplicate && !is_standard_library(&name, &self.language) {
                 topics.push(ResearchTopic { topic: topic.topic.trim().to_string(), reason: topic.reason });
             }
@@ -577,8 +583,10 @@ mod tests {
         assert!(topics(&analysis("cli", "Rust", &["std::fs"], &["Rust", "biblioteca estándar de Rust"])).is_empty());
         // Las dependencias externas se investigan aunque el modelo crea conocerlas, sin duplicados
         assert_eq!(topics(&analysis("web", "JavaScript", &["React", "Chakra UI"], &["Chakra UI v3"])), vec!["Chakra UI v3", "React"]);
-        // En un análisis de datos solo lo que el modelo pide investigar
+        // En un análisis de datos solo lo que el modelo pide investigar, y siempre que sea una dependencia
         assert!(topics(&analysis("datos", "Python", &["pandas"], &[])).is_empty());
+        assert_eq!(topics(&analysis("datos", "Python", &["API del BCE"], &["API del BCE"])), vec!["API del BCE"]);
+        assert!(topics(&analysis("cli", "Rust", &[], &["Bibliotecas de sincronización"])).is_empty());
         assert_eq!(topics(&analysis("cliente_api", "Python", &["a", "b", "c", "d"], &[])).len(), MAX_RESEARCH_TOPICS);
     }
 
