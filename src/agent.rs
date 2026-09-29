@@ -136,12 +136,28 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OrchestratorConfig {
     /// Si es None, se usa el modelo seleccionado en el chat
     pub model: Option<String>,
     pub think: Option<bool>,
+    /// Antes de planificar, preguntar al usuario las dudas que cambiarían el plan
+    #[serde(default = "default_true")]
+    pub ask_questions: bool,
+    /// Agente que documenta frameworks y APIs antes de programar; "" desactiva la investigación
+    #[serde(default = "default_research_agent")]
+    pub research_agent: String,
+}
+
+fn default_research_agent() -> String {
+    "investigador".into()
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self { model: None, think: None, ask_questions: true, research_agent: default_research_agent() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -515,7 +531,7 @@ mod tests {
     fn default_agents_file_is_valid() {
         let config = parse_config(DEFAULT_AGENTS).unwrap();
         let ids: Vec<_> = config.agents.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["codigo", "textos", "diseno", "datos", "tests", "fixer"]);
+        assert_eq!(ids, vec!["codigo", "textos", "diseno", "datos", "investigador", "tests", "fixer"]);
         assert!(config.orchestrator.model.is_some());
         assert!(config.agents.iter().all(|a| !a.description.is_empty()));
         assert!(config.chat.web_tools);

@@ -604,6 +604,7 @@ Agentes incluidos por defecto:
 | `datos` | Analiza datos escribiendo y ejecutando Python (lo usa `/data`) | `list_files`, `read_file`, `write_file`, `run_command` |
 | `tests` | Escribe y ejecuta las pruebas del proyecto (verificación de `/project`) | `list_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `run_checks` |
 | `fixer` | Corrige los fallos que encuentran las pruebas (verificación de `/project`) | `list_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `run_checks` |
+| `investigador` | Documenta frameworks y APIs antes de programar (lo usa `/project`) | `list_files`, `read_file`, `write_file`, `web_search`, `read_webpage`, `search_library` |
 
 Herramientas disponibles:
 
@@ -660,12 +661,23 @@ un eslogan, una breve descripción y tres características. El resultado final d
 ser un index.html que use el logo y los textos.
 ```
 
-1. **Planificación.** El modelo del orquestador divide el proyecto en tareas (de 2 a 6) y asigna cada una al agente adecuado, con las rutas de los archivos que debe crear.
-2. **Confirmación.** Se muestra el plan y la carpeta del proyecto (`workspace/<nombre>`). Solo se ejecuta si respondes `s`. Si no te convence, responde `n` y reformula la descripción. Si la carpeta ya existe, el programa lo avisa y sugiere cómo continuar ese proyecto en lugar de crear uno nuevo.
-3. **Ejecución.** Las tareas se ejecutan en orden. Cada agente recibe la descripción del proyecto, un resumen de lo que ya hicieron los agentes anteriores (y la indicación de leer sus archivos) y su propia tarea. No ve las tareas de los demás, para que no haga el trabajo de otros.
-4. **Errores.** Si una tarea falla, se pregunta si continuar con las siguientes.
-5. **Verificación.** Antes de dar el proyecto por terminado, se comprueba que funciona y se corrigen los fallos (ver abajo).
-6. **Informe.** Al final se muestran las tareas completadas, el resultado de la verificación, el tiempo total y los archivos creados. El resultado también queda en el log de la sesión.
+1. **Análisis.** Antes de planificar, el orquestador clasifica la petición: el tipo de proyecto (web, programa de línea de comandos, biblioteca, cliente de una API, servicio o API propia, análisis de datos, documentos u otro), el lenguaje, las dependencias externas, qué conviene investigar y qué dudas tiene:
+
+   ```
+   🔍 Tipo de proyecto: cliente de una API externa en Python · usa requests, OpenWeatherMap API
+   ❓ Antes de planificar, el orquestador tiene estas dudas (Enter: que decida él):
+      1. ¿Las temperaturas en grados Celsius o Fahrenheit?
+      >
+   ```
+
+2. **Preguntas.** Si hay dudas que cambiarían el plan (como máximo 3), las pregunta. Tus respuestas se añaden a la descripción que reciben todos los agentes; con Enter, decide él. Se desactiva con `ask_questions = false`.
+3. **Investigación.** Si el proyecto usa frameworks, bibliotecas externas o APIs de terceros, el agente `investigador` lee su documentación oficial antes de programar y escribe una hoja de referencia por tema en `docs/referencia-<tema>.md` (versión e instalación, API mínima, un ejemplo, cómo probarlo, errores típicos). En los proyectos de código se investigan todas las dependencias externas, no solo las que el modelo dice no conocer: un modelo pequeño no sabe bien lo que no sabe. Con solo la biblioteca estándar no se investiga nada. Máximo 3 temas.
+4. **Planificación.** El modelo divide el proyecto en las tareas mínimas y asigna cada una al agente adecuado, con las pautas del tipo de proyecto: una web lleva textos y diseño antes del código que los usa; un programa de línea de comandos o una biblioteca, solo código con sus tests (sin logotipo ni textos salvo que los pidas); un cliente de API, un módulo cliente con la clave en una variable de entorno y tests sin red; un análisis de datos, scripts del agente de datos. Las tareas de investigación van primero, y todos los agentes posteriores (también `tests` y `fixer` en la verificación) reciben las hojas de referencia.
+5. **Confirmación.** Se muestra el plan y la carpeta del proyecto (`workspace/<nombre>`). Solo se ejecuta si respondes `s`. Si no te convence, responde `n` y reformula la descripción. Si la carpeta ya existe, el programa lo avisa y sugiere cómo continuar ese proyecto en lugar de crear uno nuevo.
+6. **Ejecución.** Las tareas se ejecutan en orden. Cada agente recibe la descripción del proyecto, un resumen de lo que ya hicieron los agentes anteriores (y la indicación de leer sus archivos) y su propia tarea. No ve las tareas de los demás, para que no haga el trabajo de otros.
+7. **Errores.** Si una tarea falla, se pregunta si continuar con las siguientes.
+8. **Verificación.** Antes de dar el proyecto por terminado, se comprueba que funciona y se corrigen los fallos (ver abajo).
+9. **Informe.** Al final se muestran las tareas completadas, el resultado de la verificación, el tiempo total y los archivos creados. El resultado también queda en el log de la sesión.
 
 ### Verificación: pruebas → corrección → pruebas
 
@@ -774,10 +786,12 @@ think = false
 [verification]
 max_cycles = 3
 
-# Modelo que planifica /project
+# Modelo que analiza y planifica /project
 [orchestrator]
 model = "batiai/gemma4-e4b:q4"
 think = false
+ask_questions = true            # preguntar las dudas antes de planificar
+research_agent = "investigador" # "" desactiva la investigación
 
 # Modelo con visión para /image y review_visual
 [vision]

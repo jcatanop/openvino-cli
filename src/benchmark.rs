@@ -325,8 +325,10 @@ fn grade_svg(text: &str) -> Grade {
 }
 
 async fn test_planning(client: &OllamaClient, model: &str, think: Option<bool>, config: &AgentsConfig) -> Result<Grade> {
+    // Análisis fijo: se mide solo la planificación, sin preguntas ni investigación
+    let analysis = orchestrator::Analysis::of_kind("web", "HTML");
     let plan = orchestrator::plan(client, config, model, think,
-        "Una página web con la carta de un restaurante: un logo, los textos de los platos y el index.html", None).await?;
+        "Una página web con la carta de un restaurante: un logo, los textos de los platos y el index.html", &analysis, None).await?;
     let agents: HashSet<&str> = plan.tasks.iter().map(|t| t.agent.as_str()).collect();
     if plan.tasks.len() >= 2 && agents.len() >= 2 {
         Ok((Some(true), format!("plan válido: {} tareas para {} agentes", plan.tasks.len(), agents.len())))

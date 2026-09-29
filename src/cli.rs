@@ -1388,9 +1388,34 @@ impl ModelCLI {
                 (input.to_string(), None)
             }
         };
-        let description = description.as_str();
+        // 1. Análisis: tipo de proyecto, tecnologías, qué investigar y qué dudas tiene el orquestador
         let started = std::time::Instant::now();
-        let plan = orchestrator::plan(&self.client, &config, &planner_model, config.orchestrator.think, description, existing.as_ref()).await?;
+        let analysis = orchestrator::analyze(&self.client, &planner_model, config.orchestrator.think, &description, existing.as_ref()).await?;
+        let language = if analysis.language.trim().is_empty() { String::new() } else { format!(" en {}", analysis.language.trim()) };
+        let dependencies = if analysis.dependencies.is_empty() { String::new() } else { format!(" · usa {}", analysis.dependencies.join(", ")) };
+        println!("{}", format!("🔍 Tipo de proyecto: {}{}{}  ({} s)", analysis.kind_label(), language, dependencies, started.elapsed().as_secs()).bright_yellow());
+
+        // 2. Dudas que cambiarían el plan: se preguntan antes de planificar
+        let questions = analysis.questions();
+        let description = if config.orchestrator.ask_questions && !questions.is_empty() {
+            println!("{}", "❓ Antes de planificar, el orquestador tiene estas dudas (Enter: que decida él):".bright_green());
+            let mut answers = Vec::new();
+            for (i, question) in questions.iter().enumerate() {
+                print!("{} ", format!("   {}. {}\n   >", i + 1, question).bright_green());
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                answers.push((question.clone(), answer.trim().to_string()));
+            }
+            orchestrator::with_clarifications(&description, &answers)
+        } else {
+            description
+        };
+        let description = description.as_str();
+
+        // 3. Plan, con las tareas de investigación que haya decidido el análisis
+        let started = std::time::Instant::now();
+        let plan = orchestrator::plan(&self.client, &config, &planner_model, config.orchestrator.think, description, &analysis, existing.as_ref()).await?;
         println!("{}", format!("   ({} s)", started.elapsed().as_secs()).bright_black());
         orchestrator::print_plan(&plan, &config.agents);
 
@@ -1422,7 +1447,8 @@ impl ModelCLI {
         }
 
         let workspace = Workspace::new(&project_dir)?;
-        self.append_to_log("Usuario (/project)", input)?;
+        let clarifications = description.split_once("\n\nAclaraciones del usuario:").map_or(String::new(), |(_, c)| format!("\n\nAclaraciones del usuario:{}", c));
+        self.append_to_log("Usuario (/project)", &format!("{}{}", input, clarifications))?;
         let started = std::time::Instant::now();
         let mut approver = ConsoleApprover::new();
         let outcomes = orchestrator::run_plan(&self.client, &config, &self.model, &workspace, description, &plan, &mut approver, Some(&self.log_file)).await;

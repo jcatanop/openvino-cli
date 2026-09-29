@@ -216,6 +216,9 @@ fn ran_no_tests(output: &str) -> bool {
     go_without_tests || output.contains("Ran 0 tests")
 }
 
+/// Extracto de las hojas de referencia que recibe el corrector
+const REFERENCE_NOTES_CHARS: usize = 4_000;
+
 pub async fn run_checks(workspace: &Workspace, checks: &[Check]) -> Vec<CheckResult> {
     let mut results = Vec::new();
     for check in checks {
@@ -376,7 +379,12 @@ pub async fn verify_project(
         if let Some(agent) = tests_agent {
             let model = agent.model.as_deref().unwrap_or(default_model);
             println!("{}", format!("🧪 {} ({})", agent.name, model).bright_green());
-            let briefing = verification_briefing(description, &files, &checks, cycle, last_fix.as_deref());
+            let mut briefing = verification_briefing(description, &files, &checks, cycle, last_fix.as_deref());
+            let references = crate::orchestrator::reference_files(workspace.root());
+            if !references.is_empty() {
+                briefing.push_str(&format!("\n\nDocumentación de referencia de las tecnologías del proyecto (léela si los tests \
+                    usan esas APIs): {}", references.join(", ")));
+            }
             let tests_workspace = Workspace::new(workspace.root())?
                 .with_write_guard(is_test_path, TESTS_ONLY_MESSAGE)
                 .with_command_guard(project_generator);
@@ -434,7 +442,12 @@ pub async fn verify_project(
         };
         let model = fixer.model.as_deref().unwrap_or(default_model);
         println!("\n{}", format!("🛠️  {} ({})", fixer.name, model).bright_green());
-        let briefing = fixer_briefing(description, &files, &digest, &tests_report, cycle, settings.max_cycles);
+        let mut briefing = fixer_briefing(description, &files, &digest, &tests_report, cycle, settings.max_cycles);
+        // Si el fallo viene de usar mal una API, el corrector necesita la API real, no la que recuerda
+        if let Some(notes) = crate::orchestrator::reference_notes(workspace.root(), REFERENCE_NOTES_CHARS) {
+            briefing.push_str(&format!("\n\nDOCUMENTACIÓN DE REFERENCIA (escrita al investigar las tecnologías del proyecto; \
+                síguela si el fallo tiene que ver con estas APIs):\n{}", notes));
+        }
         let fixer_workspace = Workspace::new(workspace.root())?.with_command_guard(project_generator);
         match fixer.run(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file).await {
             Ok(summary) => {

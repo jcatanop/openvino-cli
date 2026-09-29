@@ -13,27 +13,223 @@ const MAX_SUMMARY_CHARS: usize = 800;
 const MAX_PREVIEW_CHARS_PER_FILE: usize = 600;
 const MAX_OVERVIEW_CHARS: usize = 12_000;
 
-const PLANNER_PROMPT: &str = "Eres el director de un equipo de agentes de IA que trabajan en un proyecto de software.
-Tu trabajo es dividir el proyecto del usuario en tareas concretas y asignar cada una al agente adecuado.
+const PLANNER_PROMPT: &str = "Eres el director de un equipo de agentes de IA. Divides el proyecto del usuario en tareas \
+concretas y asignas cada una al agente adecuado. Recibes un análisis previo con el tipo de proyecto y unas pautas para ese tipo: síguelas.
 
 Reglas:
-- Para un proyecto nuevo, crea entre 2 y 6 tareas. Para cambios en un proyecto existente, crea solo las necesarias (puede ser una).
-- Asigna cada tarea a un único agente de la lista, según su especialidad.
-- Cada tarea debe entenderse por sí sola: indica qué hacer y qué archivos crear, con rutas relativas (p. ej. textos/inicio.md, diseno/logo.svg, index.html).
-- Ordena las tareas para que lo que otras necesitan se haga antes: normalmente textos y diseño van antes que el código que los usa.
-- Cuando una tarea dependa de otra, indica en qué archivos encontrará ese trabajo previo y cómo usarlo
-  (p. ej. 'muestra el logo con <img src=assets/logo.svg>', 'usa las clases y variables de assets/styles.css').
-- En un proyecto de código nuevo que use un lenguaje con archivo de proyecto o un framework (Rust, React, Vue, Node, Go...), \
-la primera tarea de código crea la estructura mínima escribiendo sus archivos: Cargo.toml y src/main.rs; o package.json con \
-dependencias y scripts build y test, index.html y el punto de entrada (p. ej. src/main.jsx); o go.mod. Nunca con generadores \
-interactivos (create-react-app, npm create, cargo new).
-- Mantén el proyecto pequeño y realizable; no añadas tareas que el usuario no pidió. Una aplicación de línea de comandos, \
-un script o una biblioteca no necesitan logotipo, estilos ni textos de marketing: no crees tareas de diseño ni de textos para \
-ellos salvo que el usuario las pida.
-- Si el usuario pide tests, inclúyelos en la tarea de código que implementa la lógica (la lógica y sus tests en la misma tarea).
-- Escribe los nombres de archivo exactamente como los exige la herramienta (p. ej. Cargo.toml, con C mayúscula).
-- 'carpeta' es un nombre corto para la carpeta del proyecto, en minúsculas y con guiones (p. ej. landing-recetas).
+- Crea las tareas mínimas necesarias (normalmente entre 1 y 5). No añadas tareas ni archivos que el usuario no pidió \
+ni que el tipo de proyecto no necesite.
+- Asigna cada tarea a un único agente de la lista, según su especialidad. No hace falta usar a todos los agentes.
+- Cada tarea debe entenderse por sí sola: indica qué hacer y qué archivos crear o modificar, con rutas relativas exactas \
+(respetando mayúsculas: Cargo.toml, package.json).
+- Ordena las tareas para que lo que otras necesitan se haga antes, y cuando una tarea dependa de otra, indica en qué \
+archivos está ese trabajo previo y cómo usarlo.
+- En un proyecto de código nuevo con archivo de proyecto (Cargo.toml, package.json, go.mod...), la primera tarea de código \
+crea la estructura escribiendo sus archivos, nunca con generadores interactivos (create-react-app, npm create, cargo new).
+- Si el usuario pide tests, van en la misma tarea que el código que prueban.
+- 'carpeta' es un nombre corto para la carpeta del proyecto, en minúsculas y con guiones (p. ej. sincronizador-carpetas).
 - Escribe las tareas en español.";
+
+const ANALYSIS_PROMPT: &str = "Analizas la petición de un proyecto de software antes de planificarlo. Responde en JSON:
+- tipo: web (página o aplicación web), cli (programa de línea de comandos o script), biblioteca, cliente_api (programa que \
+consume una API externa), servicio_api (servidor o API propia), datos (análisis de datos o informes con cifras), documentos \
+(textos o contenidos sin código), otro.
+- lenguaje: lenguaje principal; vacío si no hay código.
+- dependencias: frameworks, bibliotecas externas y APIs de terceros que usará el proyecto. No incluyas el lenguaje ni su \
+biblioteca estándar. Si el usuario pide no usar dependencias externas, lista vacía.
+- investigar: de esas dependencias, las que conviene consultar en la documentación oficial antes de programar (versiones \
+recientes, APIs de terceros, frameworks que cambian a menudo), cada una con el motivo.
+- preguntas: como máximo 3 dudas cuya respuesta cambiaría el plan y que no se pueden decidir con un valor razonable por \
+defecto. Si la petición es clara, lista vacía. No preguntes detalles que puedas decidir tú.";
+
+/// Tipos de proyecto que distingue el análisis, con las pautas de planificación de cada uno.
+const PROJECT_KINDS: [(&str, &str, &str); 8] = [
+    ("web", "página o aplicación web",
+     "Si la web necesita contenidos, logotipo o estilos, crea antes esas tareas (textos, diseño) y después el código que los \
+      integra, indicando sus rutas (p. ej. 'muestra el logo con <img src=diseno/logo.svg>'). Una web estática: index.html, CSS y JS. \
+      Con framework (React, Vue...): primero la estructura (package.json con scripts build y test, index.html, punto de entrada)."),
+    ("cli", "programa de línea de comandos",
+     "Solo agentes de código: sin logotipo, estilos ni textos de marketing salvo que el usuario los pida. La lógica va en un \
+      módulo o biblioteca propia (en Rust, src/lib.rs) con sus tests, y el programa principal solo lee los argumentos y la llama. \
+      Suele bastar con 1 o 2 tareas: estructura + lógica con tests, y la interfaz de línea de comandos."),
+    ("biblioteca", "biblioteca",
+     "Solo agentes de código: la API pública con su documentación en el código y sus tests. Sin diseño ni textos salvo que se \
+      pidan. Suele bastar con 1 o 2 tareas."),
+    ("cliente_api", "cliente de una API externa",
+     "Código: un módulo cliente que encapsula las llamadas (URL base, autenticación leída de una variable de entorno, nunca \
+      claves en el código, manejo de errores HTTP), tests que no dependan de la red (respuestas simuladas o datos de ejemplo), \
+      y la interfaz que lo usa. Las tareas de código deben seguir la documentación de referencia de la API."),
+    ("servicio_api", "servicio o API propia",
+     "Código: estructura, rutas o endpoints y su lógica, y tests que prueben los endpoints sin arrancar un servidor que se quede \
+      escuchando. Documenta los endpoints en un README solo si se pide."),
+    ("datos", "análisis de datos",
+     "Asigna el trabajo al agente de datos: scripts de Python que lean los datos y calculen los resultados; cualquier informe usa \
+      las cifras que imprimen esos scripts. Sin diseño ni textos de marketing. Suele bastar con 1 o 2 tareas."),
+    ("documentos", "documentos o contenidos",
+     "Asigna el trabajo al agente de textos (y al de diseño solo si se piden elementos gráficos). Sin tareas de código salvo que se pidan."),
+    ("otro", "proyecto",
+     "Elige los agentes según lo que pida el usuario, sin añadir tareas que no sean necesarias."),
+];
+
+/// Tipos de proyecto de código en los que las dependencias externas se investigan siempre.
+const CODE_KINDS: [&str; 5] = ["web", "cli", "biblioteca", "cliente_api", "servicio_api"];
+const MAX_QUESTIONS: usize = 3;
+const MAX_RESEARCH_TOPICS: usize = 3;
+/// Hojas de referencia que escribe el investigador (docs/referencia-<tema>.md)
+const REFERENCE_DIR: &str = "docs";
+const REFERENCE_PREFIX: &str = "referencia-";
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResearchTopic {
+    #[serde(rename = "tema")]
+    pub topic: String,
+    #[serde(rename = "motivo", default)]
+    pub reason: String,
+}
+
+/// Resultado del análisis previo a la planificación.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Analysis {
+    #[serde(rename = "tipo")]
+    pub kind: String,
+    #[serde(rename = "lenguaje", default)]
+    pub language: String,
+    #[serde(rename = "dependencias", default)]
+    pub dependencies: Vec<String>,
+    #[serde(rename = "investigar", default)]
+    pub research: Vec<ResearchTopic>,
+    #[serde(rename = "preguntas", default)]
+    pub questions: Vec<String>,
+}
+
+impl Analysis {
+    /// Análisis sin dependencias, investigación ni preguntas.
+    pub fn of_kind(kind: &str, language: &str) -> Self {
+        Self { kind: kind.into(), language: language.into(), dependencies: Vec::new(), research: Vec::new(), questions: Vec::new() }
+    }
+
+    fn kind_entry(&self) -> (&'static str, &'static str, &'static str) {
+        PROJECT_KINDS.iter().copied().find(|(id, _, _)| *id == self.kind).unwrap_or(PROJECT_KINDS[PROJECT_KINDS.len() - 1])
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        self.kind_entry().1
+    }
+
+    /// Dudas para el usuario, sin vacías y como máximo MAX_QUESTIONS.
+    pub fn questions(&self) -> Vec<String> {
+        self.questions.iter().map(|q| q.trim().to_string()).filter(|q| !q.is_empty()).take(MAX_QUESTIONS).collect()
+    }
+
+    /// Temas que se investigarán antes de programar. No depende solo del modelo (uno pequeño no sabe
+    /// bien lo que no sabe): en proyectos de código se investigan también todas las dependencias externas.
+    pub fn research_topics(&self) -> Vec<ResearchTopic> {
+        let mut topics: Vec<ResearchTopic> = Vec::new();
+        let forced = CODE_KINDS.contains(&self.kind.as_str()).then_some(&self.dependencies).into_iter().flatten()
+            .map(|d| ResearchTopic { topic: d.clone(), reason: "dependencia externa del proyecto".into() });
+        for topic in self.research.iter().cloned().chain(forced) {
+            let name = topic.topic.trim().to_lowercase();
+            let duplicate = topics.iter().any(|t| { let t = t.topic.to_lowercase(); t.contains(&name) || name.contains(&t) });
+            if !name.is_empty() && !duplicate && !is_standard_library(&name, &self.language) {
+                topics.push(ResearchTopic { topic: topic.topic.trim().to_string(), reason: topic.reason });
+            }
+        }
+        topics.truncate(MAX_RESEARCH_TOPICS);
+        topics
+    }
+}
+
+/// El lenguaje o su biblioteca estándar no necesitan investigación.
+fn is_standard_library(topic: &str, language: &str) -> bool {
+    let pattern = regex::Regex::new(r"(?i)\bstd\b|stdlib|est[aá]ndar|standard").unwrap();
+    pattern.is_match(topic) || (!language.trim().is_empty() && topic.eq_ignore_ascii_case(language.trim()))
+}
+
+fn analysis_schema() -> Value {
+    let kinds: Vec<&str> = PROJECT_KINDS.iter().map(|(id, _, _)| *id).collect();
+    json!({
+        "type": "object",
+        "properties": {
+            "tipo": { "type": "string", "enum": kinds },
+            "lenguaje": { "type": "string" },
+            "dependencias": { "type": "array", "items": { "type": "string" } },
+            "investigar": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": { "tema": { "type": "string" }, "motivo": { "type": "string" } },
+                    "required": ["tema", "motivo"],
+                },
+            },
+            "preguntas": { "type": "array", "items": { "type": "string" } },
+        },
+        "required": ["tipo", "lenguaje", "dependencias", "investigar", "preguntas"],
+    })
+}
+
+/// Primer paso del orquestador: qué tipo de proyecto es, qué tecnologías usa, qué investigar y qué preguntar.
+pub async fn analyze(client: &OllamaClient, model: &str, think: Option<bool>, description: &str, existing: Option<&ProjectSnapshot>) -> Result<Analysis> {
+    let request = match existing {
+        None => format!("Proyecto nuevo:\n{}", description),
+        Some(project) => format!("Cambios en un proyecto existente (archivos: {}):\n{}", project.files.join(", "), description),
+    };
+    let messages = vec![AgentMessage::new("system", ANALYSIS_PROMPT), AgentMessage::new("user", request)];
+    let reply = client.chat_once(model, &messages, &[], think, Some(&analysis_schema())).await?;
+    serde_json::from_str(reply.content.trim())
+        .with_context(|| format!("El análisis no es un JSON válido: {}", reply.content.chars().take(200).collect::<String>()))
+}
+
+/// Añade a la descripción las respuestas del usuario a las dudas del análisis.
+pub fn with_clarifications(description: &str, answers: &[(String, String)]) -> String {
+    if answers.is_empty() {
+        return description.to_string();
+    }
+    let lines: Vec<String> = answers.iter()
+        .map(|(q, a)| format!("- {} → {}", q, if a.trim().is_empty() { "(decide tú con un valor razonable)" } else { a.trim() }))
+        .collect();
+    format!("{}\n\nAclaraciones del usuario:\n{}", description, lines.join("\n"))
+}
+
+/// Ruta de la hoja de referencia de un tema.
+fn reference_path(topic: &str) -> String {
+    format!("{}/{}{}.md", REFERENCE_DIR, REFERENCE_PREFIX, slugify(topic))
+}
+
+fn research_task(topic: &ResearchTopic) -> String {
+    format!(
+        "Investiga {} ({}) y escribe la hoja de referencia {} para los agentes que programarán el proyecto. \
+         Busca primero con search_library por si ya está guardada; si no, usa web_search y lee la documentación oficial con \
+         read_webpage. La hoja debe contener: 1) versión actual y cómo se instala o declara la dependencia; 2) la API mínima \
+         que necesita este proyecto, con los nombres y firmas exactos; 3) un ejemplo corto y completo; 4) cómo se prueba \
+         (tests, respuestas simuladas sin red); 5) errores típicos. Copia firmas y ejemplos de la documentación, no los \
+         inventes, e indica la URL de cada fuente.",
+        topic.topic, topic.reason.trim(), reference_path(&topic.topic)
+    )
+}
+
+/// Hojas de referencia que existen en el proyecto (rutas relativas).
+pub fn reference_files(root: &std::path::Path) -> Vec<String> {
+    let mut files: Vec<String> = std::fs::read_dir(root.join(REFERENCE_DIR)).into_iter().flatten().flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(REFERENCE_PREFIX) && name.ends_with(".md"))
+        .map(|name| format!("{}/{}", REFERENCE_DIR, name))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Contenido de las hojas de referencia, recortado, para el agente que corrige fallos.
+pub fn reference_notes(root: &std::path::Path, max_chars: usize) -> Option<String> {
+    let files = reference_files(root);
+    let per_file = max_chars / files.len().max(1);
+    let notes: Vec<String> = files.iter()
+        .filter_map(|f| std::fs::read_to_string(root.join(f)).ok().map(|text| {
+            let cut: String = text.chars().take(per_file).collect();
+            format!("### {}\n{}{}", f, cut, if cut.len() < text.len() { "\n[...]" } else { "" })
+        }))
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("\n\n"))
+}
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PlannedTask {
@@ -179,10 +375,21 @@ pub async fn plan(
     model: &str,
     think: Option<bool>,
     description: &str,
+    analysis: &Analysis,
     existing: Option<&ProjectSnapshot>,
 ) -> Result<Plan> {
-    // Los agentes de verificación (pruebas y corrección) actúan al final, no reciben tareas
-    let agents: Vec<Agent> = config.agents.iter().filter(|a| !config.verification.is_verification_agent(&a.id)).cloned().collect();
+    // Los agentes de verificación (pruebas y corrección) actúan al final y el investigador lo decide
+    // el programa a partir del análisis: el planificador no les asigna tareas
+    let research_agent = config.agents.iter().find(|a| a.id == config.orchestrator.research_agent);
+    let agents: Vec<Agent> = config.agents.iter()
+        .filter(|a| !config.verification.is_verification_agent(&a.id) && Some(a.id.as_str()) != research_agent.map(|r| r.id.as_str()))
+        .cloned().collect();
+    let research: Vec<ResearchTopic> = match research_agent {
+        Some(_) => analysis.research_topics().into_iter()
+            .filter(|t| !existing.is_some_and(|p| p.files.contains(&reference_path(&t.topic))))
+            .collect(),
+        None => Vec::new(),
+    };
     let team: String = agents.iter()
         .map(|a| format!("- {}: {}. {}", a.id, a.name, a.description))
         .collect::<Vec<_>>()
@@ -193,6 +400,20 @@ pub async fn plan(
     } else {
         team
     };
+    let (_, kind_label, guidance) = analysis.kind_entry();
+    let mut context = format!("Análisis previo: {}{}.", kind_label,
+        if analysis.language.trim().is_empty() { String::new() } else { format!(" en {}", analysis.language.trim()) });
+    if !analysis.dependencies.is_empty() {
+        context.push_str(&format!(" Dependencias: {}.", analysis.dependencies.join(", ")));
+    }
+    context.push_str(&format!("\nPautas para este tipo de proyecto: {}", guidance));
+    let references: Vec<String> = research.iter().map(|t| reference_path(&t.topic)).collect();
+    if !references.is_empty() {
+        context.push_str(&format!(
+            "\nAntes de tus tareas, un investigador escribirá documentación de referencia en: {}. Indica en las tareas de código \
+             que la lean y sigan (versiones, nombres de funciones, ejemplos). No crees tareas de investigación.", references.join(", ")));
+    }
+    let team = format!("{}\n\n{}", team, context);
     let messages = vec![
         AgentMessage::new("system", PLANNER_PROMPT),
         AgentMessage::new("user", match existing {
@@ -210,6 +431,10 @@ pub async fn plan(
     let schema = plan_schema(&agents);
     let reply = client.chat_once(model, &messages, &[], think, Some(&schema)).await?;
     let mut plan = parse_plan(&reply.content, &agents)?;
+    if let Some(agent) = research_agent {
+        let tasks = research.iter().map(|t| PlannedTask { agent: agent.id.clone(), task: research_task(t) });
+        plan.tasks.splice(0..0, tasks);
+    }
     if let Some(project) = existing {
         plan.folder = project.folder.clone();
         plan.existing_files = project.files.clone();
@@ -228,7 +453,7 @@ pub fn print_plan(plan: &Plan, agents: &[Agent]) {
 }
 
 /// Mensaje para un agente: el proyecto completo, el plan, lo que ya hizo el equipo y su tarea.
-fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutcome], agents: &[Agent]) -> String {
+fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutcome], agents: &[Agent], references: &[String]) -> String {
     // Solo se muestra la tarea propia: con el plan completo a la vista, los modelos pequeños
     // tienden a hacer también el trabajo de los demás agentes.
     let mut briefing = if plan.existing_files.is_empty() {
@@ -258,6 +483,13 @@ fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutco
              Antes de empezar, lee con read_file los archivos de ese trabajo que tu tarea deba usar \
              e intégralos tal como están, sin recrearlos.\n\n",
             previous.join("\n")
+        ));
+    }
+    if !references.is_empty() {
+        briefing.push_str(&format!(
+            "Documentación de referencia del proyecto: {}. Léela con read_file antes de escribir código que use esas \
+             tecnologías y sigue sus versiones, nombres de funciones y ejemplos en lugar de escribirlos de memoria.\n\n",
+            references.join(", ")
         ));
     }
     let later: Vec<&str> = plan.tasks[index + 1..].iter()
@@ -294,7 +526,9 @@ pub async fn run_plan(
         println!("\n{}", format!("▶ Tarea {}/{} — {} ({})", i + 1, plan.tasks.len(), agent.name, model).bright_green().bold());
         println!("{}", task.task.bright_white());
 
-        let briefing = task_briefing(description, plan, i, &outcomes, &config.agents);
+        // Las hojas de referencia que ya escribió el investigador se señalan al resto de agentes
+        let references = if agent.id == config.orchestrator.research_agent { Vec::new() } else { reference_files(workspace.root()) };
+        let briefing = task_briefing(description, plan, i, &outcomes, &config.agents, &references);
         let result = agent.run(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file).await;
         match &result {
             Ok(summary) => println!("{} {}", "✅".bright_green(), summary.trim()),
@@ -324,6 +558,58 @@ mod tests {
             tools: vec![],
             prompt: "p".into(),
         }).collect()
+    }
+
+    fn analysis(kind: &str, language: &str, dependencies: &[&str], research: &[&str]) -> Analysis {
+        Analysis {
+            kind: kind.into(),
+            language: language.into(),
+            dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
+            research: research.iter().map(|t| ResearchTopic { topic: t.to_string(), reason: "r".into() }).collect(),
+            questions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn research_covers_external_dependencies_of_code_projects() {
+        let topics = |a: &Analysis| a.research_topics().into_iter().map(|t| t.topic).collect::<Vec<_>>();
+        // Solo biblioteca estándar: nada que investigar, aunque el modelo lo proponga
+        assert!(topics(&analysis("cli", "Rust", &["std::fs"], &["Rust", "biblioteca estándar de Rust"])).is_empty());
+        // Las dependencias externas se investigan aunque el modelo crea conocerlas, sin duplicados
+        assert_eq!(topics(&analysis("web", "JavaScript", &["React", "Chakra UI"], &["Chakra UI v3"])), vec!["Chakra UI v3", "React"]);
+        // En un análisis de datos solo lo que el modelo pide investigar
+        assert!(topics(&analysis("datos", "Python", &["pandas"], &[])).is_empty());
+        assert_eq!(topics(&analysis("cliente_api", "Python", &["a", "b", "c", "d"], &[])).len(), MAX_RESEARCH_TOPICS);
+    }
+
+    #[test]
+    fn unknown_kinds_fall_back_to_generic_guidance() {
+        assert_eq!(analysis("cli", "", &[], &[]).kind_label(), "programa de línea de comandos");
+        assert_eq!(analysis("videojuego", "", &[], &[]).kind_label(), "proyecto");
+        let raw = r#"{"tipo": "cli", "lenguaje": "Rust", "dependencias": [], "investigar": [], "preguntas": ["¿Borrar?", " ", "b", "c", "d"]}"#;
+        let parsed: Analysis = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.questions(), vec!["¿Borrar?", "b", "c"]);
+    }
+
+    #[test]
+    fn clarifications_are_appended_to_the_description() {
+        assert_eq!(with_clarifications("Una CLI", &[]), "Una CLI");
+        let text = with_clarifications("Una CLI", &[("¿Borrar archivos?".into(), "no".into()), ("¿Subcarpetas?".into(), "".into())]);
+        assert!(text.contains("- ¿Borrar archivos? → no") && text.contains("decide tú"));
+    }
+
+    #[test]
+    fn finds_reference_notes() {
+        let dir = std::env::temp_dir().join(format!("orq_refs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        assert!(reference_notes(&dir, 100).is_none());
+        std::fs::write(dir.join("docs").join("referencia-chakra-ui.md"), "x".repeat(300)).unwrap();
+        std::fs::write(dir.join("docs").join("otra.md"), "no").unwrap();
+        assert_eq!(reference_files(&dir), vec![reference_path("Chakra UI")]);
+        let notes = reference_notes(&dir, 100).unwrap();
+        assert!(notes.starts_with("### docs/referencia-chakra-ui.md") && notes.ends_with("[...]"));
+        assert!(research_task(&ResearchTopic { topic: "Chakra UI".into(), reason: "v3".into() }).contains("docs/referencia-chakra-ui.md"));
     }
 
     #[test]
@@ -374,7 +660,7 @@ mod tests {
     fn briefing_for_existing_project_asks_to_modify_files() {
         let mut plan = parse_plan(r#"{"carpeta": "x", "tareas": [{"agente": "codigo", "tarea": "Añade un pie a index.html"}]}"#, &agents()).unwrap();
         plan.existing_files = vec!["index.html".into(), "css/styles.css".into()];
-        let briefing = task_briefing("Añadir un pie de página", &plan, 0, &[], &agents());
+        let briefing = task_briefing("Añadir un pie de página", &plan, 0, &[], &agents(), &[]);
         assert!(briefing.contains("proyecto existente"));
         assert!(briefing.contains("index.html\ncss/styles.css"));
         assert!(briefing.contains("read_file"));
@@ -394,13 +680,13 @@ mod tests {
             {"agente": "textos", "tarea": "Escribe textos/inicio.md"},
             {"agente": "codigo", "tarea": "Crea index.html usando textos/inicio.md"}]}"#, &agents()).unwrap();
 
-        let first = task_briefing("Una landing", &plan, 0, &[], &agents());
+        let first = task_briefing("Una landing", &plan, 0, &[], &agents(), &[]);
         assert!(!first.contains("read_file"));
         assert!(!first.contains("index.html"), "no debe mostrar las tareas de otros agentes");
         assert!(first.contains("Después de ti trabajarán: codigo"));
 
         let done = vec![TaskOutcome { agent_name: "textos".into(), task: plan.tasks[0].task.clone(), result: Ok("Creé textos/inicio.md".into()) }];
-        let second = task_briefing("Una landing", &plan, 1, &done, &agents());
+        let second = task_briefing("Una landing", &plan, 1, &done, &agents(), &[]);
         assert!(second.contains("Creé textos/inicio.md"));
         assert!(second.contains("read_file"));
         assert!(!second.contains("Después de ti"));

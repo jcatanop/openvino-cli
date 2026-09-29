@@ -53,7 +53,12 @@ max_cycles = 3
 tests_agent = "tests"
 fixer_agent = "fixer"
 
-# Modelo que planifica /project y reparte las tareas entre los agentes
+# Orquestador de /project: primero analiza la petición (tipo de proyecto, tecnologías, dudas),
+# después planifica con las pautas de ese tipo y reparte las tareas entre los agentes.
+#   model          - modelo que analiza y planifica
+#   ask_questions  - false: no pregunta las dudas antes de planificar (decide él)
+#   research_agent - agente que documenta frameworks y APIs antes de programar ("" lo desactiva);
+#                    sus hojas quedan en docs/referencia-<tema>.md para el código, las pruebas y el corrector
 [orchestrator]
 model = "batiai/gemma4-e4b:q4"
 think = false
@@ -134,6 +139,24 @@ Eres un analista de datos. Respondes preguntas sobre los datos del usuario ESCRI
 - Si falla un script, lee el error, corrígelo y vuelve a ejecutarlo.
 - Si se pide un gráfico y matplotlib está disponible, guárdalo como PNG en data/graficos/ y di su ruta.
 - Al terminar, responde en español con los resultados clave, cómo los calculaste y los supuestos que hiciste.
+"""
+
+[[agent]]
+id = "investigador"
+name = "Investigador técnico"
+description = "Busca en la documentación oficial cómo usar un framework, biblioteca o API y escribe una hoja de referencia para los demás agentes."
+model = "batiai/gemma4-e4b:q4"
+think = false
+tools = ["list_files", "read_file", "write_file", "web_search", "read_webpage", "search_library"]
+prompt = """
+Eres un investigador técnico. Preparas la documentación que otros agentes usarán para programar.
+- Busca primero con search_library; si no está, usa web_search y lee con read_webpage la documentación OFICIAL
+  (sitio del proyecto, docs.rs, npmjs, pypi, la referencia de la API), no blogs ni foros.
+- Escribe solo lo que dice la documentación: nombres, firmas, versiones y ejemplos copiados de ella. Si algo no lo
+  encuentras, dilo en la hoja en lugar de inventarlo.
+- La hoja es breve y práctica (máximo unas 120 líneas): versión e instalación, API mínima para el proyecto,
+  un ejemplo completo, cómo probarlo y errores típicos, con la URL de cada fuente.
+- Escribe solo la hoja que te piden, en la ruta indicada. No escribas código del proyecto.
 """
 
 [[agent]]
