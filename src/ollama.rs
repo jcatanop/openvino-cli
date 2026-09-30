@@ -368,6 +368,13 @@ impl OllamaClient {
         Ok(response.status().is_success())
     }
 
+    /// Versión que informa el servidor en GET /api/version (Ollama y ov-serve la exponen).
+    pub async fn server_version(&self) -> Option<String> {
+        let response = self.client.get(format!("{}/api/version", SERVER_URL)).send().await.ok()?;
+        let json: serde_json::Value = response.json().await.ok()?;
+        json.get("version")?.as_str().map(String::from)
+    }
+
     pub async fn check_connection(&self) -> Result<(), reqwest::Error> {
         self.client.get(SERVER_URL).send().await?;
         Ok(())

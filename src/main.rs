@@ -40,7 +40,11 @@ async fn main() -> Result<()> {
 
     let client = OllamaClient::new();
     match client.check_connection().await {
-        Ok(_) => println!("{}", format!("  ✓ Conectado a {}", ollama::SERVER_URL).bright_green()),
+        Ok(_) => {
+            let version = client.server_version().await
+                .map(|v| format!(" (servidor v{})", v)).unwrap_or_default();
+            println!("{}", format!("  ✓ Conectado a {}{}", ollama::SERVER_URL, version).bright_green());
+        }
         Err(_) => {
             println!("{}", format!("  ✗ Error: no se pudo conectar a {}", ollama::SERVER_URL).bright_red());
             println!("    Asegúrate de que el servidor esté corriendo ('ollama serve' u ov-serve).");

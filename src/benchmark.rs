@@ -124,7 +124,8 @@ pub async fn evaluate_model(client: &OllamaClient, model: &ModelInfo, config: &A
     for skill in Skill::ALL {
         let started = Instant::now();
         let outcome = match skill {
-            Skill::Tools => timed(test_tools(client, name, think, &mut speed)).await,
+            Skill::Tools => timed(test_tools(client, name, think, &mut speed)).await
+                .map(|grade| explain_tools_failure(grade, model)),
             Skill::Code => timed(test_code(client, name, think, &mut speed)).await,
             Skill::Text => timed(test_text(client, name, think, &mut speed)).await,
             Skill::Design => timed(test_design(client, name, think, &mut speed)).await,
@@ -200,6 +201,16 @@ fn grade_tool_call(reply: &AgentMessage) -> Grade {
         (true, _) => (Some(true), format!("llamada correcta ({})", format)),
         (false, true) => (Some(false), "no llamó a la herramienta".to_string()),
         (false, false) => (Some(false), "llamó a la herramienta con argumentos incorrectos".to_string()),
+    }
+}
+
+/// Si el modelo no llamó a la herramienta y el servidor no le declara la capacidad "tools",
+/// lo más probable es que el servidor no le haya pasado las herramientas: se indica en el detalle.
+fn explain_tools_failure(grade: Grade, model: &ModelInfo) -> Grade {
+    match grade {
+        (Some(false), detail) if !model.capabilities.is_empty() && !model.has("tools") =>
+            (Some(false), format!("{} (el servidor no declara la capacidad 'tools' para este modelo)", detail)),
+        other => other,
     }
 }
 
@@ -486,6 +497,20 @@ mod tests {
                 skill: *s, passed: Some(passed.contains(s)), seconds: 0.0, detail: String::new(),
             }).collect(),
         }
+    }
+
+    #[test]
+    fn explains_tool_failures_when_server_lacks_tools_capability() {
+        let mut model = report("m", 1.0, &[]).model;
+        let failed = (Some(false), "no llamó a la herramienta".to_string());
+        // Sin lista de capacidades no se puede saber: el detalle queda igual
+        assert_eq!(explain_tools_failure(failed.clone(), &model).1, "no llamó a la herramienta");
+        model.capabilities = vec!["completion".into()];
+        assert!(explain_tools_failure(failed.clone(), &model).1.contains("no declara la capacidad 'tools'"));
+        model.capabilities.push("tools".into());
+        assert_eq!(explain_tools_failure(failed, &model).1, "no llamó a la herramienta");
+        let passed = (Some(true), "llamada correcta".to_string());
+        assert_eq!(explain_tools_failure(passed.clone(), &ModelInfo { capabilities: vec!["completion".into()], ..report("m", 1.0, &[]).model }), passed);
     }
 
     #[test]

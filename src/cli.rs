@@ -1534,6 +1534,8 @@ impl ModelCLI {
         let ram = benchmark::total_ram_bytes();
         let mut candidates = Vec::new();
         println!("\n{}", "=== CALIBRACIÓN DE MODELOS ===".bright_yellow());
+        let server = self.client.server_version().await.unwrap_or_else(|| "desconocida".to_string());
+        println!("{}", format!("   Servidor {} (versión {})", crate::ollama::SERVER_URL, server).bright_black());
         for model in self.client.get_available_models().await {
             match benchmark::skip_reason(&model, ram) {
                 Some(reason) => println!("{}", format!("   ➖ {} (se omite: {})", model.name, reason).bright_black()),
