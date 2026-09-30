@@ -275,11 +275,7 @@ fn grade_text(text: &str) -> Grade {
     let bullets: Vec<&str> = lines.iter().copied()
         .filter(|l| l.starts_with("- ") || l.starts_with("* ") || l.starts_with("• "))
         .collect();
-    let spanish_words = ["de", "la", "el", "en", "y", "que", "los", "las", "tu", "para", "con", "más", "sin"];
-    let spanish = text.to_lowercase()
-        .split(|c: char| !c.is_alphabetic())
-        .filter(|w| spanish_words.contains(w))
-        .count() >= 3;
+    let spanish = looks_spanish(text);
 
     if bullets.len() != 3 {
         return (Some(false), format!("escribió {} viñetas en lugar de 3", bullets.len()));
@@ -294,6 +290,23 @@ fn grade_text(text: &str) -> Grade {
         return (Some(false), "no respondió en español".to_string());
     }
     (Some(true), "siguió todas las instrucciones".to_string())
+}
+
+/// Compara palabras típicas del español (o con tildes y eñes) con palabras típicas del inglés.
+/// Tres viñetas cortas pueden tener muy pocas palabras funcionales ("- Reduce costos alimenticios."),
+/// así que no se exige un mínimo fijo: basta con que predomine el español.
+fn looks_spanish(text: &str) -> bool {
+    const SPANISH: [&str; 24] = ["de", "la", "el", "en", "y", "que", "los", "las", "tu", "tus", "para", "con",
+        "más", "sin", "del", "al", "un", "una", "por", "sobre", "a", "se", "es", "lo"];
+    const ENGLISH: [&str; 20] = ["the", "and", "of", "to", "your", "you", "for", "with", "in", "is", "a", "on",
+        "it", "more", "less", "at", "an", "are", "from", "by"];
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
+    let spanish = words.iter()
+        .filter(|w| SPANISH.contains(w) || w.contains(|c| "áéíóúñ".contains(c)))
+        .count();
+    let english = words.iter().filter(|w| ENGLISH.contains(w)).count();
+    spanish > english
 }
 
 async fn test_design(client: &OllamaClient, model: &str, think: Option<bool>, speed: &mut Speed) -> Result<Grade> {
@@ -541,6 +554,10 @@ mod tests {
         assert_eq!(grade_text("- Uno de la casa\n- Dos en el día").0, Some(false));
         assert_eq!(grade_text("Claro:\n- Comes más sano\n- Ahorras dinero con tu familia\n- Disfrutas de la cocina").0, Some(false));
         assert_eq!(grade_text("- You eat healthier\n- You save money\n- You enjoy cooking").0, Some(false));
+        // Respuestas reales de gemma4 y qwen2.5-coder: viñetas cortas en español con pocas palabras funcionales
+        assert_eq!(grade_text("- Control total sobre ingredientes y métodos.\n- Ahorras dinero comparado a comer fuera.\n- Promueve hábitos saludables y alimentación fresca.").0, Some(true));
+        assert_eq!(grade_text("- Reduce costos alimenticios.\n- Mejora la calidad nutricional.\n- Aprende nuevas recetas.").0, Some(true));
+        assert_eq!(grade_text("- Saves money on food.\n- Healthier meals with fresh ingredients.\n- Fun activity for the family.").0, Some(false));
     }
 
     #[test]
