@@ -37,10 +37,10 @@ web_tools = true
 # palabras. Si se omite esta sección, usa nomic-embed-text con similitud mínima 0.55.
 # embedding_model = "" la desactiva. bge-m3 (ollama pull bge-m3) funciona mejor cuando las
 # preguntas y los documentos están en idiomas distintos; al cambiar de modelo, los vectores
-# se recalculan solos la próxima vez.
-# [library]
-# embedding_model = "nomic-embed-text"
-# min_similarity = 0.55
+# se recalculan solos la próxima vez. Con ov-serve se usa qwen3-embedding:0.6b (multilingüe; con él
+# la similitud mínima por defecto es 0.40). Con Ollama: ollama pull qwen3-embedding:0.6b
+[library]
+embedding_model = "qwen3-embedding:0.6b"
 
 # Verificación de /project: al terminar las tareas, el agente de pruebas escribe o ejecuta los
 # tests, el programa ejecuta las comprobaciones del tipo de proyecto (npm install/build/test,
