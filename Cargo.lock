@@ -40,35 +40,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ai-local-cli"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "calamine",
- "chrono",
- "colored",
- "csv",
- "futures-util",
- "libc",
- "pdf-extract",
- "regex",
- "reqwest",
- "roxmltree",
- "scraper",
- "serde",
- "serde_json",
- "serde_yaml",
- "tokio",
- "tokio-tungstenite",
- "toml",
- "toml_edit",
- "url",
- "urlencoding",
- "walkdir",
-]
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1154,6 +1125,35 @@ dependencies = [
  "libc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "ov-client"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "calamine",
+ "chrono",
+ "colored",
+ "csv",
+ "futures-util",
+ "libc",
+ "pdf-extract",
+ "regex",
+ "reqwest",
+ "roxmltree",
+ "scraper",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "toml_edit",
+ "url",
+ "urlencoding",
+ "walkdir",
 ]
 
 [[package]]

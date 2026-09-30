@@ -1,6 +1,6 @@
 [package]
-name = "ai-local-cli"
-version = "0.1.1"
+name = "ov-client"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]

@@ -256,7 +256,7 @@ pub fn render_skill_md(name: &str, description: &str, instructions: &str) -> Res
     header.insert("name".into(), name.into());
     header.insert("description".into(), description.trim().into());
     let mut metadata = serde_yaml::Mapping::new();
-    metadata.insert("creado-con".into(), "ai-local-cli".into());
+    metadata.insert("creado-con".into(), "ov-client".into());
     metadata.insert("fecha".into(), Local::now().format("%Y-%m-%d").to_string().into());
     header.insert("metadata".into(), serde_yaml::Value::Mapping(metadata));
     Ok(format!("---\n{}---\n\n{}\n", serde_yaml::to_string(&header)?, instructions.trim()))

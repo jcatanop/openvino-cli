@@ -1,4 +1,4 @@
-# ai-local-cli
+# ov-client
 
 Cliente de terminal escrito en Rust para trabajar con modelos de IA **locales** a través de [Ollama](https://ollama.com). Los modelos, tus documentos y los archivos que se generan se quedan en tu equipo; solo se usa internet cuando se lee una página web o se busca en la web.
 
@@ -365,7 +365,7 @@ Si DuckDuckGo bloquea las búsquedas, el programa puede usar la [API de Brave Se
 1. Entra en el [panel de la API de Brave Search](https://api-dashboard.search.brave.com) y regístrate con tu correo y una contraseña.
 2. Confirma tu correo con el enlace que te envían e inicia sesión.
 3. En la sección **Plans**, elige el plan **Search** e introduce los datos de la tarjeta.
-4. En la sección **API Keys**, pulsa **Add API Key**, ponle un nombre (por ejemplo, `ai-local-cli`) y copia la clave.
+4. En la sección **API Keys**, pulsa **Add API Key**, ponle un nombre (por ejemplo, `ov-client`) y copia la clave.
 
 **Cómo configurarla:** el programa lee la clave de la variable de entorno `BRAVE_API_KEY`. No la pongas en `agents.toml` ni en ningún archivo del proyecto: está en git y la clave podría acabar publicada.
 
