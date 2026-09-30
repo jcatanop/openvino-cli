@@ -28,8 +28,19 @@ trabaja con modelos locales a través de Ollama.
 
 ## Coordinación con ov-serve
 
-ov-serve es otra sesión de Claude Code que gestiona el proyecto del servidor, en
-otra carpeta. Os comunicáis con mensajes entre sesiones:
+ov-serve es otra sesión de Claude Code que gestiona el proyecto
+`/home/norex/Desarrollos/C/openvino-serve`: un servidor en C++ que expone la API de
+Ollama (y la de OpenAI) usando OpenVINO GenAI, escuchando por defecto en
+`127.0.0.1:11434`. Este cliente habla con él igual que con Ollama.
+
+**Contrato entre ambos:** la API de Ollama. Este cliente usa (ver `src/ollama.rs`)
+`/api/chat` (con streaming, `tools` e imágenes), `/api/generate`, `/api/show`,
+`/api/tags`, `/api/embed` y `GET /`. Consulta el README de ov-serve para saber qué
+tiene implementado; si el cliente necesita algo que ov-serve aún no soporta
+(p. ej. tools, imágenes o embeddings), coordínalo con ov-serve en lugar de
+adaptar el cliente a un comportamiento que no es el de Ollama.
+
+Os comunicáis con mensajes entre sesiones:
 
 - Usa `ListAgents` para localizar la sesión de ov-serve y `SendMessage` para escribirle.
   Si no aparece, es que su sesión no está abierta: díselo al usuario y sigue con tu parte.
