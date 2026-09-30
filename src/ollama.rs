@@ -239,7 +239,7 @@ impl OllamaClient {
         let response = self.client.post(&self.api_url).json(&body).send().await?;
         let status = response.status();
         if !status.is_success() {
-            anyhow::bail!("Ollama respondió {}: {}", status, error_reason(response.text().await?));
+            anyhow::bail!("El servidor respondió {}: {}", status, error_reason(response.text().await?));
         }
         let mut stream = response.bytes_stream();
         let mut accumulator = StreamAccumulator::default();
@@ -270,7 +270,7 @@ impl OllamaClient {
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
-            anyhow::bail!("Ollama respondió {}: {}", status, error_reason(text));
+            anyhow::bail!("El servidor respondió {}: {}", status, error_reason(text));
         }
         let embeddings = serde_json::from_str::<EmbedResponse>(&text)?.embeddings;
         if embeddings.len() != inputs.len() {
@@ -329,7 +329,7 @@ impl OllamaClient {
         let text = response.text().await?;
         if !status.is_success() {
             // Ollama explica el motivo en {"error": "..."}, p. ej. si el modelo no soporta herramientas
-            anyhow::bail!("Ollama respondió {}: {}", status, error_reason(text));
+            anyhow::bail!("El servidor respondió {}: {}", status, error_reason(text));
         }
         let response = serde_json::from_str::<ToolChatResponse>(&text)?;
         Ok((response.message, response.stats))
