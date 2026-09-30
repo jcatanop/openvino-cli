@@ -67,7 +67,7 @@ think = false
 # imagen (SVG con inkscape, HTML con firefox) y devuelve sus observaciones al agente.
 # batiai/gemma4-e4b:q4 no admite imágenes; gemma4:12b sí (~1-2 min por revisión en CPU).
 [vision]
-model = "gemma4:12b"
+model = "batiai/gemma4-e4b:q4"
 think = false
 
 [[agent]]
@@ -95,7 +95,8 @@ Eres un desarrollador de software experto.
 id = "textos"
 name = "Agente de textos"
 description = "Redacta contenidos: textos de páginas web, títulos, descripciones, documentación y marketing."
-model = "llama3.1:8b"
+model = "batiai/gemma4-e4b:q4"
+think = false
 tools = ["list_files", "read_file", "write_file", "web_search", "read_webpage", "search_library", "activate_skill", "read_skill_file"]
 prompt = """
 Eres un redactor profesional y experto en contenidos.
@@ -108,7 +109,7 @@ Eres un redactor profesional y experto en contenidos.
 id = "diseno"
 name = "Agente de diseño"
 description = "Diseño gráfico como código: logotipos e iconos SVG, paletas de colores, tipografía y estilos CSS."
-model = "gemma4:12b"
+model = "qwen2.5-coder:7b"
 think = false
 tools = ["list_files", "read_file", "write_file", "review_visual", "search_library", "activate_skill", "read_skill_file"]
 prompt = """
