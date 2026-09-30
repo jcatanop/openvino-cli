@@ -2155,16 +2155,56 @@ fn ask_yes_no(question: &str) -> bool {
     }
 }
 
+pub const APP_NAME: &str = env!("CARGO_PKG_NAME");
+
+/// Versión completa: "0.2.0 (9f7b94d, 2026-09-30)". El commit y su fecha los pone
+/// build.rs; si se compiló fuera de git, queda solo el número de versión.
+pub fn version_string() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let hash = env!("OV_CLIENT_GIT_HASH");
+    let date = env!("OV_CLIENT_GIT_DATE");
+    match (hash.is_empty(), date.is_empty()) {
+        (true, _) => version.to_string(),
+        (false, true) => format!("{} ({})", version, hash),
+        (false, false) => format!("{} ({}, {})", version, hash, date),
+    }
+}
+
+/// Encierra las líneas en un marco de ancho fijo. El ancho se mide en caracteres,
+/// así que las líneas no deben llevar emojis (ocupan dos columnas y descuadran el marco).
+fn boxed(lines: &[String]) -> Vec<String> {
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) + 4;
+    let mut out = vec![format!("╭{}╮", "─".repeat(width))];
+    for line in lines {
+        if line.is_empty() {
+            out.push(format!("├{}┤", "─".repeat(width)));
+        } else {
+            let pad = width - 2 - line.chars().count();
+            out.push(format!("│  {}{}│", line, " ".repeat(pad)));
+        }
+    }
+    out.push(format!("╰{}╯", "─".repeat(width)));
+    out
+}
+
 pub fn show_welcome_banner() {
-    println!("{}", r#"
-    ╔═══════════════════════════════════════════╗
-    ║     Local CLI con RAG + Web               ║
-    ║     Conexión: Ollama local                ║
-    ║     📝 Guardado automático                ║
-    ║     📚 RAG con documentos                 ║
-    ║     🌐 Web scraping mejorado              ║
-    ╚═══════════════════════════════════════════╝
-    "#.bright_green());
+    let lines = [
+        format!("{}  v{}", APP_NAME, version_string()),
+        "Cliente de terminal para modelos de IA locales".to_string(),
+        String::new(),
+        format!("Servidor   {} (API de Ollama)", crate::ollama::SERVER_URL),
+        "Incluye    chat, documentos (RAG), web, agentes".to_string(),
+        "           y consejo de roles".to_string(),
+    ];
+    println!();
+    for (i, line) in boxed(&lines).iter().enumerate() {
+        // La primera línea de texto (nombre y versión) resaltada
+        if i == 1 {
+            println!("  {}", line.bright_cyan().bold());
+        } else {
+            println!("  {}", line.bright_green());
+        }
+    }
 }
 
 /// Resultado de interpretar lo que el usuario escribe en el menú de modelos.
@@ -2277,6 +2317,22 @@ pub async fn select_model(client: &OllamaClient) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boxed_lines_share_the_same_width() {
+        let lines = ["ov-client  v0.2.0".to_string(), String::new(), "Servidor   http://localhost:11434 (API de Ollama)".to_string()];
+        let framed = boxed(&lines);
+        assert_eq!(framed.len(), lines.len() + 2);
+        let width = framed[0].chars().count();
+        assert!(framed.iter().all(|l| l.chars().count() == width), "{:#?}", framed);
+        assert!(framed[2].starts_with('├'));
+    }
+
+    #[test]
+    fn version_string_starts_with_package_version() {
+        assert!(version_string().starts_with(env!("CARGO_PKG_VERSION")));
+        assert_eq!(APP_NAME, "ov-client");
+    }
 
     fn models() -> Vec<ModelInfo> {
         ["gemma4:12b", "llama3.1:8b"].iter()

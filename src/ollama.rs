@@ -172,6 +172,9 @@ fn parse_chat_models(json: &serde_json::Value) -> Vec<ModelInfo> {
 /// Ollama no recargue el modelo ni pierda la caché del prompt entre pasos.
 pub const AGENT_CONTEXT_TOKENS: u64 = 16_384;
 
+/// Servidor con la API de Ollama (Ollama u ov-serve).
+pub const SERVER_URL: &str = "http://localhost:11434";
+
 pub struct OllamaClient {
     client: Client,
     api_url: String,
@@ -366,7 +369,7 @@ impl OllamaClient {
     }
 
     pub async fn check_connection(&self) -> Result<(), reqwest::Error> {
-        self.client.get("http://localhost:11434").send().await?;
+        self.client.get(SERVER_URL).send().await?;
         Ok(())
     }
 }

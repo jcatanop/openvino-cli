@@ -30,15 +30,20 @@ use ollama::OllamaClient;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("{} {}", cli::APP_NAME, cli::version_string());
+        return Ok(());
+    }
+
     show_welcome_banner();
     browser::remove_stale_temp_dirs();
 
     let client = OllamaClient::new();
     match client.check_connection().await {
-        Ok(_) => println!("{}", "✓ Ollama conectado correctamente".bright_green()),
+        Ok(_) => println!("{}", format!("  ✓ Conectado a {}", ollama::SERVER_URL).bright_green()),
         Err(_) => {
-            println!("{}", "✗ Error: No se pudo conectar a Ollama".bright_red());
-            println!("  Asegúrate de que 'ollama serve' esté corriendo");
+            println!("{}", format!("  ✗ Error: no se pudo conectar a {}", ollama::SERVER_URL).bright_red());
+            println!("    Asegúrate de que el servidor esté corriendo ('ollama serve' u ov-serve).");
             return Ok(());
         }
     }
@@ -50,11 +55,15 @@ async fn main() -> Result<()> {
         library::ensure_embeddings(&client, true).await;
     }
     
-    println!("\n{}", format!("🚀 Usando modelo: {}", selected_model).bright_cyan());
-    println!("{}", "Bienvenido! Escribe /help para ver los comandos disponibles.".bright_cyan());
-    println!("{}", "📁 Documentos en './doc_input'".bright_cyan());
-    println!("{}", "🌐 Ejemplos: /web https://ejemplo.com | ¿Qué dice sobre X?".bright_magenta());
-    println!("{}", "📚 O busca en Wikipedia: /wiki inteligencia artificial".bright_magenta());
+    println!("\n{}", format!("🚀 {} v{} con el modelo {}", cli::APP_NAME, cli::version_string(), selected_model).bright_cyan());
+    println!("{}", "   ¡Bienvenido! Escribe tu pregunta, o /help para ver todos los comandos.".bright_cyan());
+    println!();
+    println!("{}", "   Para empezar:".bright_white());
+    println!("{}", "   📁 Copia documentos en ./doc_input, usa /load y pregunta sobre ellos");
+    println!("{}", "   🌐 /web https://ejemplo.com | ¿Qué dice sobre X?");
+    println!("{}", "   📚 /wiki inteligencia artificial");
+    println!("{}", "   ✍️  Texto de varias líneas: empieza y termina con \"\"\"");
+    println!("{}", "   👋 /exit para salir");
     
     fn read_multiline_input() -> Result<String> {
         let mut input = String::new();

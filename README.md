@@ -83,6 +83,8 @@ ollama pull gemma4:12b                    # visión (opcional)
 cargo run --release
 ```
 
+El ejecutable se llama `ov-client` (`target/release/ov-client`). Al arrancar muestra su versión junto con el commit y la fecha con que se compiló, por ejemplo `v0.2.0 (9f7b94d, 2026-09-30)`; para verla sin arrancar el chat, usa `ov-client --version` (o `cargo run --release -- --version`).
+
 Al arrancar, el programa comprueba la conexión con Ollama y muestra los modelos instalados para que elijas con cuál chatear:
 
 ```
