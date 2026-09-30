@@ -41,6 +41,11 @@ pub const DEFAULT_EMBEDDING_MODEL: &str = "nomic-embed-text";
 /// Medido con un PDF en francés y preguntas en español (nomic-embed-text): las relacionadas
 /// superaban 0.56 y las no relacionadas quedaban por debajo, salvo casos límite.
 pub const DEFAULT_MIN_SIMILARITY: f32 = 0.55;
+/// qwen3-embedding (con la instrucción de consulta): las preguntas relacionadas dieron 0.44-0.63 y
+/// las no relacionadas 0.27 o menos, así que su escala pide un umbral más bajo que nomic.
+const QWEN3_MIN_SIMILARITY: f32 = 0.40;
+/// Instrucción que Qwen3-Embedding recomienda anteponer a las consultas (no a los documentos).
+const QWEN3_QUERY_PREFIX: &str = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ";
 const EMBED_BATCH: usize = 16;
 /// Candidatos que aporta cada método antes de combinarlos
 const CANDIDATES: usize = 40;
@@ -530,12 +535,25 @@ pub fn embedding_settings() -> EmbeddingSettings {
         Some(m) => Some(m),
         None => Some(DEFAULT_EMBEDDING_MODEL.to_string()),
     };
-    EmbeddingSettings { model, min_similarity: library.and_then(|l| l.min_similarity).unwrap_or(DEFAULT_MIN_SIMILARITY) }
+    let default_similarity = model.as_deref().map_or(DEFAULT_MIN_SIMILARITY, default_min_similarity);
+    EmbeddingSettings { model, min_similarity: library.and_then(|l| l.min_similarity).unwrap_or(default_similarity) }
 }
 
-/// nomic-embed-text distingue documentos y preguntas con un prefijo; otros modelos no lo usan.
+/// Umbral de similitud por defecto: cada modelo de embeddings puntúa en una escala distinta.
+fn default_min_similarity(model: &str) -> f32 {
+    if model.contains("qwen3-embedding") { QWEN3_MIN_SIMILARITY } else { DEFAULT_MIN_SIMILARITY }
+}
+
+/// Prefijos (documento, consulta) que espera cada modelo: nomic-embed-text distingue ambos y
+/// qwen3-embedding solo instruye la consulta; los demás no usan ninguno.
 fn prefixes(model: &str) -> (&'static str, &'static str) {
-    if model.contains("nomic") { ("search_document: ", "search_query: ") } else { ("", "") }
+    if model.contains("nomic") {
+        ("search_document: ", "search_query: ")
+    } else if model.contains("qwen3-embedding") {
+        ("", QWEN3_QUERY_PREFIX)
+    } else {
+        ("", "")
+    }
 }
 
 /// Avisa una sola vez por sesión si el modelo de embeddings no está disponible.
@@ -784,6 +802,17 @@ mod tests {
         assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
         assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-6);
         assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn embedding_prefixes_and_thresholds_depend_on_the_model() {
+        assert_eq!(prefixes("nomic-embed-text"), ("search_document: ", "search_query: "));
+        let (document, query) = prefixes("qwen3-embedding:0.6b");
+        assert_eq!(document, "");
+        assert!(query.starts_with("Instruct: ") && query.ends_with("Query: "));
+        assert_eq!(prefixes("otro-modelo"), ("", ""));
+        assert_eq!(default_min_similarity("qwen3-embedding:0.6b"), QWEN3_MIN_SIMILARITY);
+        assert_eq!(default_min_similarity("nomic-embed-text"), DEFAULT_MIN_SIMILARITY);
     }
 
     #[test]

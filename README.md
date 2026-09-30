@@ -254,6 +254,8 @@ min_similarity = 0.55
 
 `nomic-embed-text` se entrenó sobre todo en inglés: entre preguntas en español y un documento en francés, las relacionadas quedaron entre 0.57 y 0.60 de similitud y las no relacionadas por debajo de 0.56, un margen estrecho. Si trabajas con varios idiomas, `bge-m3` (multilingüe) separa mejor; al cambiar de modelo, los vectores se recalculan solos.
 
+Con **ov-serve** usa `embedding_model = "qwen3-embedding:0.6b"` (multilingüe). Con este modelo el cliente añade a las preguntas la instrucción que recomienda Qwen3 y, si no indicas `min_similarity`, usa 0.40: con documentos en español, las preguntas relacionadas dieron entre 0.44 y 0.63 y las no relacionadas 0.27 o menos.
+
 Para empezar de cero, borra la carpeta `library/`.
 
 ### PDF escaneados e imágenes (OCR)
