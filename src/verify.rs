@@ -337,7 +337,8 @@ pub const TESTS_ONLY_MESSAGE: &str = "El agente de pruebas solo puede escribir a
 
 /// Estado declarado por el agente de pruebas ("ESTADO: OK" o "ESTADO: FALLOS").
 pub fn reported_status(report: &str) -> Option<bool> {
-    let line = Regex::new(r"(?im)^\W*ESTADO\W*:\W*(OK|FALLOS)").unwrap();
+    // Los modelos no siempre copian la palabra exacta: "FALLO", "FALLA", "FALLAS"
+    let line = Regex::new(r"(?im)^\W*ESTADO\W*:\W*(OK|FALL[OA]S?)\b").unwrap();
     line.captures(report).map(|c| c[1].eq_ignore_ascii_case("OK"))
 }
 
@@ -510,7 +511,7 @@ pub async fn verify_project(
         }
         let fixer_workspace = Workspace::new(workspace.root())?.with_command_guard(project_generator);
         let mut fixed_files = Vec::new();
-        let result = fixer.run_tracked(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file, &mut fixed_files).await;
+        let result = fixer.run_tracked(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file, false, &mut fixed_files).await;
         match &result {
             Ok(summary) => println!("{}", summary.trim().bright_white()),
             Err(e) => println!("{}", format!("⚠️  El corrector no terminó: {:#}", e).bright_yellow()),
@@ -675,6 +676,10 @@ mod tests {
     fn reads_the_status_reported_by_the_tests_agent() {
         assert_eq!(reported_status("Resumen\nESTADO: OK\nTESTS: 3/3"), Some(true));
         assert_eq!(reported_status("**ESTADO:** FALLOS\nTESTS: 1/3"), Some(false));
+        // Respuesta real de qwen2.5-coder:7b
+        assert_eq!(reported_status("ESTADO: FALLO\nTESTS: 0/0"), Some(false));
+        assert_eq!(reported_status("ESTADO: Falla"), Some(false));
+        assert_eq!(reported_status("ESTADO: OKAY"), None);
         assert_eq!(reported_status("Todo parece bien"), None);
     }
 
