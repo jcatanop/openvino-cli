@@ -271,12 +271,11 @@ impl Agent {
         log_file: Option<&Path>,
     ) -> Result<String> {
         let mut files = Vec::new();
-        self.run_tracked(client, model, workspace, task, vision_config, approver, log_file, false, &mut files).await
+        self.run_tracked(client, model, workspace, task, vision_config, approver, log_file, RunOptions::default(), &mut files).await
     }
 
     /// Como `run`, y anota en `files` los archivos que el agente creó o modificó (aunque luego falle),
-    /// para el handoff al siguiente agente. Con `require_files`, una respuesta final sin haber escrito
-    /// ningún archivo no se acepta: los modelos pequeños a veces describen el trabajo sin hacerlo.
+    /// para el handoff al siguiente agente. Ver `RunOptions` para el resto.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_tracked(
         &self,
@@ -287,9 +286,10 @@ impl Agent {
         vision_config: Option<&VisionConfig>,
         approver: &mut dyn Approver,
         log_file: Option<&Path>,
-        require_files: bool,
+        options: RunOptions,
         files: &mut Vec<String>,
     ) -> Result<String> {
+        let require_files = options.require_files;
         let can_write = self.tools.iter().any(|t| t == "write_file" || t == "edit_file");
         let mut no_file_replies = 0;
         let tool_definitions = tools::definitions_for(&self.tools);
@@ -349,6 +349,11 @@ impl Agent {
                          Llama ahora a write_file (o edit_file) para crear los archivos que pide tu tarea. Cuando estén escritos, \
                          responde con el resumen final."));
                     continue;
+                }
+                if options.handoff_report && !crate::handoff::has_sections(&reply.content) {
+                    let content = reply.content.clone();
+                    messages.push(reply);
+                    return Ok(self.handoff_report(client, model, messages, content).await);
                 }
                 return Ok(reply.content);
             }
@@ -412,6 +417,38 @@ impl Agent {
 
         bail!("El agente no terminó tras {} pasos. Prueba a dividir la tarea en partes más pequeñas.", MAX_STEPS)
     }
+
+    /// Pide al agente el informe para el equipo (hecho, decisiones, pendiente) con un esquema JSON
+    /// y sin herramientas. Si falla, se queda con su respuesta final tal cual.
+    async fn handoff_report(&self, client: &OllamaClient, model: &str, mut messages: Vec<AgentMessage>, final_reply: String) -> String {
+        println!("{}", format!("📝 [{}] resumiendo su trabajo para el equipo...", self.name).bright_black());
+        messages.push(AgentMessage::new("user", crate::handoff::REPORT_REQUEST));
+        let started = Instant::now();
+        let schema = crate::handoff::report_schema();
+        match client.chat_once(model, &messages, &[], self.think, Some(&schema)).await {
+            Ok(reply) => match crate::handoff::report_from_json(&reply.content) {
+                Some(report) => {
+                    println!("{}", format!("   ({} s)", started.elapsed().as_secs()).bright_black());
+                    report
+                }
+                None => final_reply,
+            },
+            Err(e) => {
+                println!("{}", format!("   ↳ No se pudo obtener el resumen: {:#}", e).bright_black());
+                final_reply
+            }
+        }
+    }
+}
+
+/// Opciones de `Agent::run_tracked` para las tareas de un equipo (/project y verificación).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RunOptions {
+    /// Una respuesta final sin haber escrito ningún archivo no se acepta: los modelos pequeños a
+    /// veces describen el trabajo sin hacerlo
+    pub require_files: bool,
+    /// Al terminar, pedir el informe para el siguiente agente (ver `handoff::REPORT_REQUEST`)
+    pub handoff_report: bool,
 }
 
 fn normalize_command(command: &str) -> String {

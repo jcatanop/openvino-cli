@@ -11,16 +11,52 @@ const MAX_ITEMS: usize = 6;
 /// Máximo de archivos que se listan por agente.
 const MAX_FILES: usize = 30;
 
-/// Formato de la respuesta final que se pide en las tareas de un equipo (orquestador y corrector).
-/// No va en las reglas comunes: el analista de datos responde al usuario y el agente de pruebas
-/// tiene su propio formato (ESTADO: OK | FALLOS).
-pub const REPORT_RULES: &str = "Primero haz tu tarea con las herramientas: crea o modifica los archivos con write_file o edit_file. \
-Solo cuando estén escritos, responde sin llamar herramientas, en español, con estas tres secciones:
-Hecho: lo que hiciste, en una o dos frases.
-Decisiones:
-- cada decisión que el siguiente agente deba respetar (nombres, estructura, colores, versiones...)
-Pendiente:
-- lo que no pudiste hacer o falta comprobar (escribe \"- nada\" si no queda nada)";
+/// Petición del informe final. No se da al principio de la tarea: medido contra ov-serve, si
+/// qwen2.5-coder:7b ve el formato del informe por adelantado (en la tarea o en el system) responde
+/// directamente con el informe sin hacer el trabajo (5 de 5 veces). Por eso se pide al terminar, en
+/// una llamada aparte con un esquema JSON (`report_schema`) y sin herramientas.
+pub const REPORT_REQUEST: &str = "Tu tarea ha terminado. Resume tu trabajo para el siguiente agente del equipo, en español: \
+qué hiciste (una o dos frases), las decisiones que debe respetar (nombres, estructura, colores, versiones...) \
+y lo que no pudiste hacer o falta comprobar (lista vacía si no queda nada). No inventes nada que no hayas hecho.";
+
+/// Esquema del informe final (campo `format` de la API).
+pub fn report_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "hecho": { "type": "string" },
+            "decisiones": { "type": "array", "items": { "type": "string" } },
+            "pendiente": { "type": "array", "items": { "type": "string" } },
+        },
+        "required": ["hecho", "decisiones", "pendiente"],
+    })
+}
+
+/// Convierte el informe JSON en el texto con secciones que entiende `parse_report`.
+pub fn report_from_json(json: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Report {
+        hecho: String,
+        #[serde(default)]
+        decisiones: Vec<String>,
+        #[serde(default)]
+        pendiente: Vec<String>,
+    }
+    let report: Report = serde_json::from_str(json.trim()).ok()?;
+    if report.hecho.trim().is_empty() {
+        return None;
+    }
+    let list = |items: &[String]| {
+        let items: Vec<String> = items.iter().filter(|i| !i.trim().is_empty()).map(|i| format!("- {}", i.trim())).collect();
+        if items.is_empty() { "- nada".to_string() } else { items.join("\n") }
+    };
+    Some(format!("Hecho: {}\nDecisiones:\n{}\nPendiente:\n{}", report.hecho.trim(), list(&report.decisiones), list(&report.pendiente)))
+}
+
+/// ¿La respuesta ya trae las secciones del informe?
+pub fn has_sections(text: &str) -> bool {
+    text.lines().any(|line| section_header(line).is_some())
+}
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -241,6 +277,17 @@ mod tests {
         assert!(text.contains("Archivos creados o modificados: logo.svg"));
         assert!(text.contains("- naranja #E67E22") && text.contains("- versión oscura"));
         assert_eq!(all_pending(&[handoff]), vec!["Diseño: versión oscura"]);
+    }
+
+    #[test]
+    fn converts_the_json_report_into_sections() {
+        let text = report_from_json(r#"{"hecho": "Creé el logo", "decisiones": ["naranja #E67E22", " "], "pendiente": []}"#).unwrap();
+        assert_eq!(text, "Hecho: Creé el logo\nDecisiones:\n- naranja #E67E22\nPendiente:\n- nada");
+        let (done, decisions, pending) = parse_report(&text);
+        assert_eq!((done.as_str(), decisions, pending.len()), ("Creé el logo", vec!["naranja #E67E22".to_string()], 0));
+        assert!(has_sections(&text) && !has_sections("He creado el logo."));
+        assert!(report_from_json("no es json").is_none());
+        assert!(report_from_json(r#"{"hecho": " ", "decisiones": [], "pendiente": []}"#).is_none());
     }
 
     #[test]

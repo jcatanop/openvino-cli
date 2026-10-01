@@ -528,14 +528,16 @@ fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutco
             later.join(", ")
         ));
     }
-    // La tarea va al final: si el formato de la respuesta queda lo último, los modelos pequeños
-    // escriben directamente el informe sin usar las herramientas
+    // El informe para el equipo se pide al terminar (handoff::REPORT_REQUEST), no aquí
     briefing.push_str(&format!(
-        "{}\n\nTU TAREA (haz solo esto y crea únicamente los archivos que pide):\n{}",
-        crate::handoff::REPORT_RULES, plan.tasks[index].task
+        "TU TAREA (haz solo esto y crea únicamente los archivos que pide):\n{}",
+        plan.tasks[index].task
     ));
     briefing
 }
+
+/// Las tareas del plan deben escribir archivos y dejan un informe para el resto del equipo.
+const TEAM_TASK: crate::agent::RunOptions = crate::agent::RunOptions { require_files: true, handoff_report: true };
 
 /// Ejecuta las tareas del plan en orden, cada una con su agente, dentro de la carpeta del proyecto.
 pub async fn run_plan(
@@ -564,12 +566,12 @@ pub async fn run_plan(
             match Workspace::new(workspace.root()) {
                 Ok(guarded) => {
                     let guarded = guarded.with_write_guard(is_reference_path, REFERENCE_ONLY_MESSAGE);
-                    agent.run_tracked(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file, true, &mut files).await
+                    agent.run_tracked(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file, TEAM_TASK, &mut files).await
                 }
                 Err(e) => Err(e),
             }
         } else {
-            agent.run_tracked(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file, true, &mut files).await
+            agent.run_tracked(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file, TEAM_TASK, &mut files).await
         };
         match &result {
             Ok(summary) => println!("{} {}", "✅".bright_green(), summary.trim()),
@@ -740,7 +742,7 @@ mod tests {
         assert!(briefing.contains("proyecto existente"));
         assert!(briefing.contains("index.html\ncss/styles.css"));
         assert!(briefing.contains("read_file"));
-        assert!(briefing.ends_with("Añade un pie a index.html") && briefing.contains(crate::handoff::REPORT_RULES));
+        assert!(briefing.ends_with("Añade un pie a index.html"));
     }
 
     #[test]
@@ -770,7 +772,6 @@ mod tests {
         assert!(second.contains("- Tono cercano, de tú") && second.contains("- Falta el texto del pie"));
         assert!(second.contains("read_file"));
         assert!(!second.contains("Después de ti"));
-        assert!(second.contains(crate::handoff::REPORT_RULES));
         assert!(second.ends_with("TU TAREA (haz solo esto y crea únicamente los archivos que pide):\nCrea index.html usando textos/inicio.md"));
     }
 }

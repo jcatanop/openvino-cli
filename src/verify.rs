@@ -402,11 +402,10 @@ fn fixer_briefing(description: &str, files: &str, team: &str, digest: &str, test
         "Proyecto:\n{}\n\nArchivos del proyecto:\n{}\n\n{}El proyecto NO pasa la verificación (ciclo {} de {}).\n\n\
          SALIDA LITERAL DE LAS COMPROBACIONES QUE FALLAN:\n{}\n\nREPORTE DEL AGENTE DE PRUEBAS:\n{}\n\n\
          Encuentra la causa raíz y corrígela con el cambio mínimo. Lee los archivos antes de modificarlos. \
-         Después ejecuta el comando que fallaba para comprobar que ahora funciona.\n\n{}",
+         Después ejecuta el comando que fallaba para comprobar que ahora funciona.",
         description, files, team_section(team), cycle, max,
         if digest.is_empty() { "(ninguna: fallan los tests escritos por el agente de pruebas)" } else { digest },
-        tests_report.chars().take(4_000).collect::<String>(),
-        crate::handoff::REPORT_RULES
+        tests_report.chars().take(4_000).collect::<String>()
     )
 }
 
@@ -511,7 +510,7 @@ pub async fn verify_project(
         }
         let fixer_workspace = Workspace::new(workspace.root())?.with_command_guard(project_generator);
         let mut fixed_files = Vec::new();
-        let result = fixer.run_tracked(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file, false, &mut fixed_files).await;
+        let result = fixer.run_tracked(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file, crate::agent::RunOptions { require_files: false, handoff_report: true }, &mut fixed_files).await;
         match &result {
             Ok(summary) => println!("{}", summary.trim().bright_white()),
             Err(e) => println!("{}", format!("⚠️  El corrector no terminó: {:#}", e).bright_yellow()),
