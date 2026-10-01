@@ -154,6 +154,17 @@ impl Workspace {
         Ok(truncate(&content, MAX_READ_CHARS))
     }
 
+    /// La ruta de write_file debe ser la de un archivo: "diseno/" crearía un archivo vacío llamado
+    /// "diseno" y después no se podría escribir "diseno/logo.svg".
+    fn check_file_path(&self, relative: &str) -> Result<()> {
+        let trimmed = relative.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed.ends_with('/') || trimmed.ends_with('\\') || self.resolve(trimmed)?.is_dir() {
+            bail!("'{}' es una carpeta, no un archivo. Indica la ruta completa del archivo (por ejemplo, 'diseno/logo.svg'): \
+                   las carpetas se crean solas al escribirlo", relative);
+        }
+        Ok(())
+    }
+
     fn write_file(&self, relative: &str, content: &str) -> Result<String> {
         let path = self.resolve(relative)?;
         if let Some(parent) = path.parent() {
@@ -241,6 +252,7 @@ impl Workspace {
             "write_file" => {
                 let (path, content) = (arg("path")?, arg("content")?);
                 self.check_write_allowed(path)?;
+                self.check_file_path(path)?;
                 let exists = self.resolve(path)?.exists();
                 let description = format!(
                     "{} '{}' ({} líneas):\n{}",
@@ -485,6 +497,19 @@ mod tests {
         assert!(out.contains("guardado"), "{}", out);
         assert_eq!(ws.execute("read_file", &json!({ "path": "src/a.txt" }), &mut Always(true)).await, "hola");
         assert_eq!(ws.execute("list_files", &json!({}), &mut Always(true)).await, "src/a.txt");
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_folder_paths() {
+        let ws = workspace("carpeta");
+        // Caso real de qwen2.5-coder: crear "diseno/" antes de escribir el logo
+        let out = ws.execute("write_file", &json!({ "path": "diseno/", "content": "" }), &mut Always(true)).await;
+        assert!(out.starts_with("Error") && out.contains("es una carpeta"), "{}", out);
+        assert!(!ws.root().join("diseno").exists());
+        let out = ws.execute("write_file", &json!({ "path": "diseno/logo.svg", "content": "<svg/>" }), &mut Always(true)).await;
+        assert!(out.contains("guardado"), "{}", out);
+        let out = ws.execute("write_file", &json!({ "path": "diseno", "content": "x" }), &mut Always(true)).await;
+        assert!(out.starts_with("Error"), "una carpeta existente tampoco: {}", out);
     }
 
     #[tokio::test]
