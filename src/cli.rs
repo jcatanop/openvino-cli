@@ -548,24 +548,43 @@ impl ModelCLI {
 
     /// Si el mensaje incluye algo como "recuerda que..." o "me llamo...", propone guardarlo en la memoria.
     fn offer_to_remember(&self, user_input: &str) {
-        let Some(fact) = memory::suggest(user_input) else { return };
         let path = Path::new(memory::MEMORY_FILE);
-        if memory::load(path).iter().any(|f| f.text.to_lowercase() == fact.to_lowercase()) {
-            return;
-        }
-        if ask_yes_no(&format!("💾 ¿Quieres que recuerde esto en próximas sesiones? «{}»", fact)) {
-            self.remember(&fact);
+        for fact in memory::suggest_all(user_input) {
+            if memory::load(path).iter().any(|f| f.text.to_lowercase() == fact.to_lowercase()) {
+                continue;
+            }
+            // Si cambia un dato que ya recordaba (otro nombre, otra empresa), la pregunta es si sustituirlo
+            if !memory::same_topic(path, &fact).is_empty()
+                || ask_yes_no(&format!("💾 ¿Quieres que recuerde esto en próximas sesiones? «{}»", fact)) {
+                self.remember(&fact);
+            }
         }
     }
 
-    /// "/remember <dato>"
+    /// "/remember <dato>". Si ya había un dato del mismo tema, pregunta antes de sustituirlo.
     pub fn remember(&self, text: &str) {
-        match memory::add(Path::new(memory::MEMORY_FILE), text) {
-            Ok(true) => {
-                println!("{}", format!("🧠 Lo recordaré: {}", text.trim()).bright_green());
-                let _ = self.append_to_log("Memoria · nuevo dato", text.trim());
+        let path = Path::new(memory::MEMORY_FILE);
+        let text = text.trim();
+        let old = memory::same_topic(path, text);
+        if !old.is_empty() {
+            let list: Vec<String> = old.iter().map(|f| format!("«{}»", f.text)).collect();
+            let topic = memory::topic_of(text).unwrap_or("este tema");
+            if !ask_yes_no(&format!("🔁 Sobre {} recordaba {}. ¿Lo sustituyo por «{}»?", topic, list.join(" y "), text)) {
+                println!("{}", "No guardé el dato nuevo: sigo recordando lo anterior.".bright_black());
+                return;
             }
-            Ok(false) => println!("{}", "Ya lo recordaba.".bright_black()),
+        }
+        match memory::add(path, text) {
+            Ok(memory::Added::New) => {
+                println!("{}", format!("🧠 Lo recordaré: {}", text).bright_green());
+                let _ = self.append_to_log("Memoria · nuevo dato", text);
+            }
+            Ok(memory::Added::Replaced(old)) => {
+                let before: Vec<&str> = old.iter().map(|f| f.text.as_str()).collect();
+                println!("{}", format!("🔁 Actualizado: «{}» → «{}»", before.join("», «"), text).bright_green());
+                let _ = self.append_to_log("Memoria · dato actualizado", &format!("{} → {}", before.join(" | "), text));
+            }
+            Ok(memory::Added::Duplicate) => println!("{}", "Ya lo recordaba.".bright_black()),
             Err(e) => println!("{}: {:#}", "Error".bright_red(), e),
         }
     }
@@ -579,8 +598,14 @@ impl ModelCLI {
             return;
         }
         for (i, fact) in facts.iter().enumerate() {
-            println!("{}. {}  {}", i + 1, fact.text, format!("({})", fact.added).bright_black());
+            let topic = fact.topic.as_deref().map_or(String::new(), |t| format!("[{}] ", t));
+            let date = match &fact.updated {
+                Some(updated) => format!("({}, actualizado {})", fact.added, updated),
+                None => format!("({})", fact.added),
+            };
+            println!("{}. {}{}  {}", i + 1, topic.bright_cyan(), fact.text, date.bright_black());
         }
+        println!("{}", "Los datos con [tema] tienen un solo valor: uno nuevo del mismo tema sustituye al anterior.".bright_black());
         println!("{}", "Borrar un dato: /forget <número> · borrar todo: /forget all".bright_black());
     }
 

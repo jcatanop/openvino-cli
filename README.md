@@ -185,11 +185,21 @@ Con `/remember <dato>` el modelo recuerda algo en todas las sesiones: tu nombre,
 ```
 Tú > Hola, me llamo Norex y trabajo en AppOX. ¿Qué puedes hacer por mí?
 batiai/gemma4-e4b:q4: ...
-💾 ¿Quieres que recuerde esto en próximas sesiones? «Me llamo Norex y trabajo en AppOX» [s/n]: s
+💾 ¿Quieres que recuerde esto en próximas sesiones? «Me llamo Norex» [s/n]: s
+💾 ¿Quieres que recuerde esto en próximas sesiones? «Trabajo en AppOX» [s/n]: s
 ```
 
-- Si escribes frases como "recuerda que...", "me llamo...", "prefiero..." o "trabajo en...", al terminar la respuesta te pregunta si quieres que lo recuerde.
-- `/memory` muestra lo que recuerda; `/forget <número>` o `/forget all` lo borra.
+- Si escribes frases como "recuerda que...", "me llamo...", "prefiero..." o "trabajo en...", al terminar la respuesta te pregunta si quieres que lo recuerde. Una frase que mezcla varios temas se separa en un dato por tema.
+- **Un solo valor por tema.** Los datos de nombre, trabajo (empresa), cargo, residencia, correo y teléfono tienen un tema. Si recuerdas un dato nuevo de un tema que ya tenía, te pregunta si sustituye al anterior. Así el modelo nunca ve dos versiones contradictorias (por ejemplo, dos empresas):
+
+  ```
+  Tú > /remember Mi empresa es Biddox
+  🔁 Sobre trabajo recordaba «Trabajo en AppOX». ¿Lo sustituyo por «Mi empresa es Biddox»? [s/n]: s
+  🔁 Actualizado: «Trabajo en AppOX» → «Mi empresa es Biddox»
+  ```
+
+  Si respondes `n`, no se guarda el dato nuevo. Los datos sin tema (preferencias, fechas, decisiones...) se acumulan.
+- `/memory` muestra lo que recuerda, con su `[tema]` y la fecha en que se guardó o actualizó; `/forget <número>` o `/forget all` lo borra.
 - Los datos se guardan en `memory.json` y se usan en el chat, los agentes y el consejo (no en `/RAG_only`, que solo responde con tus documentos).
 
 ### Exportar a Word, PDF, ODT o HTML

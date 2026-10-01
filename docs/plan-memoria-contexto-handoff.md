@@ -3,6 +3,22 @@
 Tres mejoras del cliente, en este orden. Ninguna cambia la API con el servidor (Ollama u ov-serve):
 todo es del lado del cliente.
 
+**Estado:** las tres fases están implementadas.
+
+| Fase | Versión | Commits |
+|---|---|---|
+| 1 · Handoff | 0.5.0–0.5.1 | `27d90ee`, `4c67ce7`, `4a446ee` |
+| 2 · Contexto persistente | 0.6.0 | `c7d62f6`, `b30f2d3` |
+| 3 · Memoria canónica | 0.7.0 | ver el historial de `src/memory.rs` |
+
+Cambios respecto al diseño original, por lo que se vio en pruebas reales contra ov-serve:
+- Fase 1: el formato de cierre no va en las reglas comunes (chocaba con el analista de datos y el
+  agente de pruebas), solo en las tareas del orquestador y del corrector. Se añadió una salvaguarda:
+  si un agente del equipo termina sin escribir ningún archivo, se le devuelve la respuesta, porque
+  qwen2.5-coder:7b describía el trabajo sin hacerlo.
+- Fase 3: no hay memoria por proyecto separada; las decisiones de cada proyecto ya viven en su
+  estado (fase 2). Las frases que mezclan temas se separan en un dato por tema.
+
 ## Fase 1 · Handoff estructurado entre agentes
 
 **Problema.** En `/project`, cada agente recibe el mensaje final de los anteriores como texto libre,
