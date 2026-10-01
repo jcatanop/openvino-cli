@@ -13,7 +13,8 @@ const MAX_READ_CHARS: usize = 100_000;
 const MAX_OUTPUT_CHARS: usize = 8_000;
 const MAX_LISTED_FILES: usize = 300;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-const IGNORED_DIRS: [&str; 4] = [".git", "target", "node_modules", ".venv"];
+/// `.ov-client` guarda el estado del proyecto (project_state): es del programa, no de los agentes
+const IGNORED_DIRS: [&str; 5] = [".git", "target", "node_modules", ".venv", crate::project_state::STATE_DIR];
 
 /// Decide si una acción con efectos (escribir archivos, ejecutar comandos) puede realizarse.
 pub trait Approver {
@@ -44,6 +45,9 @@ impl Workspace {
     }
 
     fn check_write_allowed(&self, path: &str) -> Result<()> {
+        if crate::project_state::is_state_path(path) {
+            bail!("'{}' está en {}, la carpeta reservada del programa: los agentes no pueden escribir en ella", path, crate::project_state::STATE_DIR);
+        }
         if let Some((allowed, message)) = self.write_guard {
             if !allowed(path) {
                 bail!("{} ('{}')", message, path);
@@ -481,6 +485,20 @@ mod tests {
         assert!(out.contains("guardado"), "{}", out);
         assert_eq!(ws.execute("read_file", &json!({ "path": "src/a.txt" }), &mut Always(true)).await, "hola");
         assert_eq!(ws.execute("list_files", &json!({}), &mut Always(true)).await, "src/a.txt");
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_see_or_write_the_project_state() {
+        let ws = workspace("estado");
+        std::fs::create_dir_all(ws.root().join(".ov-client")).unwrap();
+        std::fs::write(ws.root().join(".ov-client").join("estado.json"), "{}").unwrap();
+        std::fs::write(ws.root().join("index.html"), "<p>").unwrap();
+        assert_eq!(ws.execute("list_files", &json!({}), &mut Always(true)).await, "index.html");
+        let out = ws.execute("write_file", &json!({ "path": ".ov-client/estado.json", "content": "x" }), &mut Always(true)).await;
+        assert!(out.starts_with("Error") && out.contains("reservada"), "{}", out);
+        let out = ws.execute("edit_file", &json!({ "path": "./.ov-client/estado.json", "old_string": "{}", "new_string": "x" }), &mut Always(true)).await;
+        assert!(out.starts_with("Error"), "{}", out);
+        assert_eq!(std::fs::read_to_string(ws.root().join(".ov-client").join("estado.json")).unwrap(), "{}");
     }
 
     #[tokio::test]

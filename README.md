@@ -176,7 +176,7 @@ Si escribes un comando que no existe (por ejemplo, con una errata), el programa 
   - Ollama reutiliza lo que ya leyó mientras el principio de la conversación no cambie; el programa mantiene fijas las instrucciones durante toda la respuesta para no romper esa reutilización (medido: 0,7 s frente a 75 s con un historial de 3.000 tokens).
   - El contenido largo no se queda en el historial: tras responder, la página de `/web` o los fragmentos de la biblioteca añadidos al mensaje se sustituyen por una nota breve (la página sigue en la biblioteca y en el log).
   - Cuando el historial supera unos 24.000 caracteres, los mensajes antiguos se resumen en un párrafo con los datos importantes (nombres, cifras, fechas, decisiones) y se conservan completos los 6 más recientes. `/compact` lo hace en el momento. `/stats` muestra cuánto historial lee el modelo.
-  - `/save` y el log guardan siempre la conversación completa, no el resumen.
+  - `/save` y el log guardan siempre la conversación completa. `/save` guarda además el resumen, y `/context` lo recupera, así una conversación larga no hay que volver a resumirla al cargarla.
 
 ### Memoria entre sesiones
 
@@ -678,10 +678,15 @@ ser un index.html que use el logo y los textos.
 3. **Investigación.** Si el proyecto usa frameworks, bibliotecas externas o APIs de terceros, el agente `investigador` lee su documentación oficial antes de programar y escribe una hoja de referencia por tema en `docs/referencia-<tema>.md` (versión e instalación, API mínima, un ejemplo, cómo probarlo, errores típicos). En los proyectos de código se investigan todas las dependencias externas, no solo las que el modelo dice no conocer: un modelo pequeño no sabe bien lo que no sabe. Solo se investigan dependencias: con solo la biblioteca estándar no se investiga nada, aunque el modelo lo proponga. Máximo 3 temas.
 4. **Planificación.** El modelo divide el proyecto en las tareas mínimas y asigna cada una al agente adecuado, con las pautas del tipo de proyecto: una web lleva textos y diseño antes del código que los usa; un programa de línea de comandos o una biblioteca, solo código con sus tests (sin logotipo ni textos salvo que los pidas); un cliente de API, un módulo cliente con la clave en una variable de entorno y tests sin red; un análisis de datos, scripts del agente de datos. Las tareas de investigación van primero, y todos los agentes posteriores (también `tests` y `fixer` en la verificación) reciben las hojas de referencia.
 5. **Confirmación.** Se muestra el plan y la carpeta del proyecto (`workspace/<nombre>`). Solo se ejecuta si respondes `s`. Si no te convence, responde `n` y reformula la descripción. Si la carpeta ya existe, el programa lo avisa y sugiere cómo continuar ese proyecto en lugar de crear uno nuevo.
-6. **Ejecución.** Las tareas se ejecutan en orden. Cada agente recibe la descripción del proyecto, un resumen de lo que ya hicieron los agentes anteriores (y la indicación de leer sus archivos) y su propia tarea. No ve las tareas de los demás, para que no haga el trabajo de otros.
+6. **Ejecución.** Las tareas se ejecutan en orden. Cada agente recibe la descripción del proyecto, el **handoff** de los agentes anteriores (y la indicación de leer sus archivos) y su propia tarea. No ve las tareas de los demás, para que no haga el trabajo de otros. El handoff de cada agente tiene:
+   - **Archivos** creados o modificados. Los anota el programa a partir de las herramientas que se completaron, no el modelo, así que es fiable aunque la tarea falle a medias.
+   - **Hecho**, **Decisiones** y **Pendiente**, que el agente escribe al terminar. Los siguientes deben respetar sus decisiones y hacer lo pendiente que les toque.
+
+   Si un agente da su tarea por terminada sin haber escrito ningún archivo (los modelos pequeños a veces describen el trabajo sin hacerlo), se le pide que lo haga. Si a la tercera sigue sin escribir nada, la tarea cuenta como fallida.
 7. **Errores.** Si una tarea falla, se pregunta si continuar con las siguientes.
 8. **Verificación.** Antes de dar el proyecto por terminado, se comprueba que funciona y se corrigen los fallos (ver abajo).
-9. **Informe.** Al final se muestran las tareas completadas, el resultado de la verificación, el tiempo total y los archivos creados. El resultado también queda en el log de la sesión.
+9. **Informe.** Al final se muestran las tareas completadas con sus archivos, lo que quedó pendiente según los agentes, el resultado de la verificación, el tiempo total y los archivos del proyecto. El resultado también queda en el log de la sesión.
+10. **Estado del proyecto.** Lo pedido, el handoff de cada tarea y el resultado de la verificación se guardan en `<proyecto>/.ov-client/estado.json` y, en formato legible, en `estado.md`. Se conservan las 10 últimas ejecuciones. Los agentes no ven esta carpeta ni pueden escribir en ella, y la verificación no la tiene en cuenta.
 
 ### Verificación: pruebas → corrección → pruebas
 
@@ -745,7 +750,7 @@ Para pedir cambios sobre un proyecto que ya está en `./workspace`, pon el nombr
 /project sazon-app: Mejora el logo para que el nombre no se superponga al icono y úsalo más grande en la cabecera
 ```
 
-1. El programa lee los archivos de la carpeta y se los muestra al orquestador, con el inicio de cada uno.
+1. El programa lee los archivos de la carpeta y se los muestra al orquestador, con el inicio de cada uno. Si el proyecto tiene **estado guardado** (`.ov-client/estado.json`), le añade el historial: qué se pidió antes, qué hizo cada agente y con qué archivos, sus decisiones y, de la última ejecución, lo que quedó pendiente y el último error. El historial también llega a los agentes y a la verificación, y está limitado a unos 4.000 caracteres (si no cabe, se descartan primero las ejecuciones más antiguas).
 2. El orquestador planifica **solo las tareas necesarias para esos cambios** (puede ser una sola) y dice en cada una qué archivos existentes hay que modificar.
 3. Se muestra el plan (`=== PLAN DE CAMBIOS ===`) y, si lo confirmas, se ejecuta dentro de esa misma carpeta.
 4. Cada agente recibe la lista de archivos del proyecto y la indicación de leer los que deba modificar antes de empezar, y de conservar lo que no haya que cambiar.

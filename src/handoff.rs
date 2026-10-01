@@ -22,7 +22,8 @@ Decisiones:
 Pendiente:
 - lo que no pudiste hacer o falta comprobar (escribe \"- nada\" si no queda nada)";
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Handoff {
     pub agent: String,
     pub task: String,

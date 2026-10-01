@@ -1447,7 +1447,12 @@ impl ModelCLI {
         }
 
         let workspace = Workspace::new(&project_dir)?;
-        let clarifications = description.split_once("\n\nAclaraciones del usuario:").map_or(String::new(), |(_, c)| format!("\n\nAclaraciones del usuario:{}", c));
+        // Los agentes y la verificación reciben también el historial del proyecto, si lo hay
+        let history = orchestrator::history_section(existing.as_ref().and_then(|p| p.history.as_deref()));
+        let request = description;
+        let description = format!("{}{}", request, history);
+        let description = description.as_str();
+        let clarifications = request.split_once("\n\nAclaraciones del usuario:").map_or(String::new(), |(_, c)| format!("\n\nAclaraciones del usuario:{}", c));
         self.append_to_log("Usuario (/project)", &format!("{}{}", input, clarifications))?;
         let started = std::time::Instant::now();
         let mut approver = ConsoleApprover::new();
@@ -1513,6 +1518,18 @@ impl ModelCLI {
                 println!("{}", format!("   Para seguir corrigiéndolo: /project {}: <describe el error o pega la salida>", plan.folder).bright_black());
                 report.push_str(&format!("Último error:\n{}\n", failure));
             }
+        }
+        // Estado del proyecto para el próximo /project sobre esta carpeta
+        let run = crate::project_state::ProjectRun {
+            date: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            request: request.to_string(),
+            tasks: outcomes.iter().map(|o| o.handoff.clone()).collect(),
+            verification: verification_line(verification.as_ref(), unfinished.len()),
+            last_failure: verification.as_ref().and_then(|v| v.last_failure.clone()),
+        };
+        match crate::project_state::append_run(workspace.root(), run) {
+            Ok(path) => println!("{}", format!("🗂️  Estado guardado en {}", path.display()).bright_black()),
+            Err(e) => println!("{}", format!("⚠️  No se pudo guardar el estado del proyecto: {:#}", e).bright_yellow()),
         }
         let files = workspace.execute("list_files", &serde_json::json!({}), &mut approver).await;
         println!("\n{} {}\n{}", "📁 Archivos en".bright_yellow(), workspace.root().display(), files.bright_white());
@@ -2205,6 +2222,20 @@ fn boxed(lines: &[String]) -> Vec<String> {
     }
     out.push(format!("╰{}╯", "─".repeat(width)));
     out
+}
+
+/// Resultado de la verificación en una línea, para el estado del proyecto.
+fn verification_line(outcome: Option<&verify::VerificationOutcome>, unfinished: usize) -> String {
+    let Some(outcome) = outcome else { return "sin verificación (desactivada)".to_string() };
+    let checks = if outcome.checks.is_empty() { String::new() } else { format!(" ({})", outcome.checks.join(", ")) };
+    match outcome.status {
+        verify::VerificationStatus::Passed if unfinished > 0 =>
+            format!("las comprobaciones pasan{}, pero {} tarea(s) no se completaron", checks, unfinished),
+        verify::VerificationStatus::Passed => format!("verificado en {} ciclo(s){}", outcome.cycles, checks),
+        verify::VerificationStatus::Failed => format!("no pasó la verificación tras {} ciclo(s){}", outcome.cycles, checks),
+        verify::VerificationStatus::Unverifiable => "sin verificar: no había nada que comprobar".to_string(),
+        verify::VerificationStatus::Skipped => "sin verificar: no se permitió ejecutar las comprobaciones".to_string(),
+    }
 }
 
 pub fn show_welcome_banner() {

@@ -176,7 +176,8 @@ fn analysis_schema() -> Value {
 pub async fn analyze(client: &OllamaClient, model: &str, think: Option<bool>, description: &str, existing: Option<&ProjectSnapshot>) -> Result<Analysis> {
     let request = match existing {
         None => format!("Proyecto nuevo:\n{}", description),
-        Some(project) => format!("Cambios en un proyecto existente (archivos: {}):\n{}", project.files.join(", "), description),
+        Some(project) => format!("Cambios en un proyecto existente (archivos: {}):\n{}{}", project.files.join(", "), description,
+            history_section(project.history.as_deref())),
     };
     let messages = vec![AgentMessage::new("system", ANALYSIS_PROMPT), AgentMessage::new("user", request)];
     let reply = client.chat_once(model, &messages, &[], think, Some(&analysis_schema())).await?;
@@ -266,6 +267,8 @@ pub struct ProjectSnapshot {
     pub folder: String,
     pub files: Vec<String>,
     overview: String,
+    /// Historial de los /project anteriores en la carpeta (project_state), si lo hay
+    pub history: Option<String>,
 }
 
 /// Lee los archivos de la carpeta de un proyecto existente.
@@ -289,7 +292,18 @@ pub fn snapshot(folder: &str, workspace: &Workspace) -> Result<ProjectSnapshot> 
         };
         overview.push_str(&format!("\n### {}\n{}\n", file, preview));
     }
-    Ok(ProjectSnapshot { folder: folder.to_string(), files, overview })
+    let history = crate::project_state::load(workspace.root()).history();
+    Ok(ProjectSnapshot { folder: folder.to_string(), files, overview, history })
+}
+
+/// Historial del proyecto para los prompts, o nada si es la primera vez que se trabaja en él.
+pub fn history_section(history: Option<&str>) -> String {
+    match history {
+        Some(history) => format!(
+            "\n\nHISTORIAL DEL PROYECTO (lo que se pidió e hizo antes en esta carpeta; ✅ completada, ❌ no completada):\n{}",
+            history),
+        None => String::new(),
+    }
 }
 
 /// "carpeta: cambios" → Some((carpeta, cambios)) si lo anterior a ':' es una sola palabra.
@@ -435,12 +449,13 @@ pub async fn plan(
         AgentMessage::new("user", match existing {
             None => format!("Agentes disponibles:\n{}\n\nProyecto:\n{}", team, description),
             Some(project) => format!(
-                "Agentes disponibles:\n{}\n\nEl proyecto YA EXISTE en la carpeta '{}'. Archivos actuales (inicio de cada uno):\n{}\n\n\
+                "Agentes disponibles:\n{}\n\nEl proyecto YA EXISTE en la carpeta '{}'. Archivos actuales (inicio de cada uno):\n{}{}\n\n\
                  Cambios que pide el usuario:\n{}\n\n\
                  Crea solo las tareas necesarias para estos cambios. Si un solo agente puede hacer todo el cambio, \
                  crea UNA única tarea. No crees archivos nuevos si basta con modificar los existentes. \
-                 En cada tarea indica qué archivos existentes debe leer y modificar, con las rutas tal como aparecen arriba.",
-                team, project.folder, project.overview, description
+                 En cada tarea indica qué archivos existentes debe leer y modificar, con las rutas tal como aparecen arriba. \
+                 Respeta las decisiones del historial salvo que el usuario pida cambiarlas.",
+                team, project.folder, project.overview, history_section(project.history.as_deref()), description
             ),
         }),
     ];
@@ -631,6 +646,30 @@ mod tests {
         assert_eq!(with_clarifications("Una CLI", &[]), "Una CLI");
         let text = with_clarifications("Una CLI", &[("¿Borrar archivos?".into(), "no".into()), ("¿Subcarpetas?".into(), "".into())]);
         assert!(text.contains("- ¿Borrar archivos? → no") && text.contains("decide tú"));
+    }
+
+    #[test]
+    fn snapshot_includes_the_saved_project_history() {
+        let dir = std::env::temp_dir().join(format!("orq_historial_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<h1>Carta</h1>").unwrap();
+        let workspace = Workspace::new(&dir).unwrap();
+        assert!(snapshot("carta", &workspace).unwrap().history.is_none());
+        assert_eq!(history_section(None), "");
+
+        let result: Result<String> = Ok("Hecho: logo\nDecisiones:\n- naranja #E67E22".into());
+        let handoff = crate::handoff::Handoff::new("Diseño", "Logo", &result, vec!["logo.svg".into()]);
+        crate::project_state::append_run(&dir, crate::project_state::ProjectRun {
+            date: "2026-10-01 18:00".into(), request: "Web de la carta".into(), tasks: vec![handoff],
+            verification: "verificado en 1 ciclo(s)".into(), last_failure: None,
+        }).unwrap();
+        let project = snapshot("carta", &workspace).unwrap();
+        assert_eq!(project.files, vec!["index.html"], "el estado no aparece como archivo del proyecto");
+        let section = history_section(project.history.as_deref());
+        assert!(section.contains("HISTORIAL DEL PROYECTO") && section.contains("Web de la carta"));
+        assert!(section.contains("Diseño: Logo → logo.svg") && section.contains("naranja #E67E22"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

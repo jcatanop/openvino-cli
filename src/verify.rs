@@ -20,7 +20,7 @@ use crate::tools::{Approver, Workspace};
 const CHECK_TIMEOUT: Duration = Duration::from_secs(900);
 /// Final de la salida de cada comprobación que se conserva (donde aparecen los errores)
 const CHECK_OUTPUT_CHARS: usize = 6_000;
-const SKIPPED_DIRS: [&str; 8] = ["node_modules", "target", ".venv", "venv", "dist", "build", ".git", "__pycache__"];
+const SKIPPED_DIRS: [&str; 9] = ["node_modules", "target", ".venv", "venv", "dist", "build", ".git", "__pycache__", crate::project_state::STATE_DIR];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CheckKind {

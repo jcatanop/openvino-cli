@@ -21,6 +21,7 @@ mod data;
 mod audio;
 mod verify;
 mod handoff;
+mod project_state;
 
 use anyhow::Result;
 use std::io::{self, Write};
