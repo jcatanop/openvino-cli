@@ -1462,7 +1462,8 @@ impl ModelCLI {
             format!("{}\n\nTAREAS QUE NO SE COMPLETARON (el proyecto no estará terminado hasta que se hagan):\n{}", description, unfinished.join("\n"))
         };
         let verification = if config.verification.enabled {
-            Some(verify::verify_project(&self.client, &config, &self.model, &workspace, &verify_description, &mut approver, Some(&self.log_file)).await?)
+            let team: Vec<_> = outcomes.iter().map(|o| o.handoff.clone()).collect();
+            Some(verify::verify_project(&self.client, &config, &self.model, &workspace, &verify_description, &team, &mut approver, Some(&self.log_file)).await?)
         } else {
             None
         };
@@ -1475,6 +1476,19 @@ impl ModelCLI {
             let status = if outcome.result.is_ok() { "✅" } else { "❌" };
             println!("{} [{}] {}", status, outcome.agent_name.bright_cyan(), outcome.task);
             report.push_str(&format!("{} [{}] {}\n", status, outcome.agent_name, outcome.task));
+            if !outcome.handoff.files.is_empty() {
+                println!("{}", format!("   📄 {}", outcome.handoff.files.join(", ")).bright_black());
+                report.push_str(&format!("   Archivos: {}\n", outcome.handoff.files.join(", ")));
+            }
+        }
+        let handoffs: Vec<_> = outcomes.iter().map(|o| o.handoff.clone()).collect();
+        let pending = crate::handoff::all_pending(&handoffs);
+        if !pending.is_empty() {
+            println!("\n{}", "Pendiente según los agentes:".bright_yellow());
+            for item in &pending {
+                println!("   - {}", item);
+            }
+            report.push_str(&format!("Pendiente según los agentes:\n- {}\n", pending.join("\n- ")));
         }
         if let Some(outcome) = &verification {
             let checks = if outcome.checks.is_empty() { String::new() } else { format!(" ({})", outcome.checks.join(", ")) };

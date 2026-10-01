@@ -368,7 +368,7 @@ pub struct VerificationOutcome {
     pub last_failure: Option<String>,
 }
 
-fn verification_briefing(description: &str, files: &str, checks: &[Check], cycle: usize, last_fix: Option<&str>) -> String {
+fn verification_briefing(description: &str, files: &str, team: &str, checks: &[Check], cycle: usize, last_fix: Option<&str>) -> String {
     let planned: Vec<String> = checks.iter().map(|c| match &c.kind {
         CheckKind::Command(cmd) => format!("- {}: {}", c.name, cmd),
         CheckKind::StaticLinks | CheckKind::MissingManifest(_) => format!("- {}", c.name),
@@ -381,21 +381,31 @@ fn verification_briefing(description: &str, files: &str, checks: &[Check], cycle
                               resultado; escribe tests nuevos solo si faltan.", fix),
     };
     format!(
-        "Proyecto que se acaba de desarrollar (verificación, ciclo {}):\n{}\n\nArchivos del proyecto:\n{}\n\n\
+        "Proyecto que se acaba de desarrollar (verificación, ciclo {}):\n{}\n\nArchivos del proyecto:\n{}\n\n{}\
          El programa ejecutará además estas comprobaciones y decidirá con su código de salida:\n{}\n\n{}",
-        cycle, description, files, checks_text, focus
+        cycle, description, files, team_section(team), checks_text, focus
     )
 }
 
-fn fixer_briefing(description: &str, files: &str, digest: &str, tests_report: &str, cycle: usize, max: usize) -> String {
+/// Sección con el handoff del equipo (vacía si no lo hay, p. ej. fuera de /project).
+fn team_section(team: &str) -> String {
+    if team.trim().is_empty() {
+        String::new()
+    } else {
+        format!("Trabajo del equipo (archivos que tocó cada agente, sus decisiones y lo que dejó pendiente):\n{}\n", team)
+    }
+}
+
+fn fixer_briefing(description: &str, files: &str, team: &str, digest: &str, tests_report: &str, cycle: usize, max: usize) -> String {
     format!(
-        "Proyecto:\n{}\n\nArchivos del proyecto:\n{}\n\nEl proyecto NO pasa la verificación (ciclo {} de {}).\n\n\
+        "Proyecto:\n{}\n\nArchivos del proyecto:\n{}\n\n{}El proyecto NO pasa la verificación (ciclo {} de {}).\n\n\
          SALIDA LITERAL DE LAS COMPROBACIONES QUE FALLAN:\n{}\n\nREPORTE DEL AGENTE DE PRUEBAS:\n{}\n\n\
          Encuentra la causa raíz y corrígela con el cambio mínimo. Lee los archivos antes de modificarlos. \
-         Después ejecuta el comando que fallaba para comprobar que ahora funciona.",
-        description, files, cycle, max,
+         Después ejecuta el comando que fallaba para comprobar que ahora funciona.\n\n{}",
+        description, files, team_section(team), cycle, max,
         if digest.is_empty() { "(ninguna: fallan los tests escritos por el agente de pruebas)" } else { digest },
-        tests_report.chars().take(4_000).collect::<String>()
+        tests_report.chars().take(4_000).collect::<String>(),
+        crate::handoff::REPORT_RULES
     )
 }
 
@@ -406,9 +416,11 @@ pub async fn verify_project(
     default_model: &str,
     workspace: &Workspace,
     description: &str,
+    team: &[crate::handoff::Handoff],
     approver: &mut dyn Approver,
     log_file: Option<&Path>,
 ) -> Result<VerificationOutcome> {
+    let team = crate::handoff::render_all(team);
     let settings = &config.verification;
     let tests_agent = config.agents.iter().find(|a| a.id == settings.tests_agent);
     let fixer_agent = config.agents.iter().find(|a| a.id == settings.fixer_agent);
@@ -427,7 +439,7 @@ pub async fn verify_project(
         if let Some(agent) = tests_agent {
             let model = agent.model.as_deref().unwrap_or(default_model);
             println!("{}", format!("🧪 {} ({})", agent.name, model).bright_green());
-            let mut briefing = verification_briefing(description, &files, &checks, cycle, last_fix.as_deref());
+            let mut briefing = verification_briefing(description, &files, &team, &checks, cycle, last_fix.as_deref());
             let references = crate::orchestrator::reference_files(workspace.root());
             if !references.is_empty() {
                 briefing.push_str(&format!("\n\nDocumentación de referencia de las tecnologías del proyecto (léela si los tests \
@@ -490,23 +502,25 @@ pub async fn verify_project(
         };
         let model = fixer.model.as_deref().unwrap_or(default_model);
         println!("\n{}", format!("🛠️  {} ({})", fixer.name, model).bright_green());
-        let mut briefing = fixer_briefing(description, &files, &digest, &tests_report, cycle, settings.max_cycles);
+        let mut briefing = fixer_briefing(description, &files, &team, &digest, &tests_report, cycle, settings.max_cycles);
         // Si el fallo viene de usar mal una API, el corrector necesita la API real, no la que recuerda
         if let Some(notes) = crate::orchestrator::reference_notes(workspace.root(), REFERENCE_NOTES_CHARS) {
             briefing.push_str(&format!("\n\nDOCUMENTACIÓN DE REFERENCIA (escrita al investigar las tecnologías del proyecto; \
                 síguela si el fallo tiene que ver con estas APIs):\n{}", notes));
         }
         let fixer_workspace = Workspace::new(workspace.root())?.with_command_guard(project_generator);
-        match fixer.run(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file).await {
-            Ok(summary) => {
-                println!("{}", summary.trim().bright_white());
-                last_fix = Some(summary);
-            }
-            Err(e) => {
-                println!("{}", format!("⚠️  El corrector no terminó: {:#}", e).bright_yellow());
-                last_fix = Some(format!("(el corrector no terminó: {:#})", e));
-            }
+        let mut fixed_files = Vec::new();
+        let result = fixer.run_tracked(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file, &mut fixed_files).await;
+        match &result {
+            Ok(summary) => println!("{}", summary.trim().bright_white()),
+            Err(e) => println!("{}", format!("⚠️  El corrector no terminó: {:#}", e).bright_yellow()),
         }
+        // El agente de pruebas recibe el handoff del corrector: qué archivos tocó y qué dejó pendiente
+        let handoff = crate::handoff::Handoff::new(&fixer.name, &format!("Corregir los fallos del ciclo {}", cycle), &result, fixed_files);
+        if let Some(path) = log_file {
+            let _ = crate::chat_log::append(path, &format!("Handoff · {}", fixer.name), &handoff.render());
+        }
+        last_fix = Some(handoff.render());
     }
     Ok(outcome)
 }

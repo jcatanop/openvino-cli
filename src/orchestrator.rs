@@ -8,7 +8,6 @@ use crate::ollama::{AgentMessage, OllamaClient};
 use crate::tools::{Approver, Workspace};
 
 const MAX_TASKS: usize = 8;
-const MAX_SUMMARY_CHARS: usize = 800;
 /// Al continuar un proyecto, el planificador ve el inicio de cada archivo hasta este total
 const MAX_PREVIEW_CHARS_PER_FILE: usize = 600;
 const MAX_OVERVIEW_CHARS: usize = 12_000;
@@ -317,6 +316,8 @@ pub struct TaskOutcome {
     pub agent_name: String,
     pub task: String,
     pub result: Result<String>,
+    /// Lo que el agente deja al resto del equipo: archivos, decisiones y pendientes
+    pub handoff: crate::handoff::Handoff,
 }
 
 /// Esquema JSON que obliga al modelo a devolver un plan con agentes existentes.
@@ -487,17 +488,13 @@ fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutco
         )
     };
     if !done.is_empty() {
-        let previous: Vec<String> = done.iter()
-            .map(|o| match &o.result {
-                Ok(summary) => format!("- {}: {}", o.agent_name, summary.chars().take(MAX_SUMMARY_CHARS).collect::<String>()),
-                Err(e) => format!("- {}: NO se completó ({})", o.agent_name, e),
-            })
-            .collect();
+        let handoffs: Vec<crate::handoff::Handoff> = done.iter().map(|o| o.handoff.clone()).collect();
         briefing.push_str(&format!(
-            "Trabajo ya realizado por el equipo:\n{}\n\n\
+            "Trabajo ya realizado por el equipo (los archivos los registró el programa):\n{}\n\
              Antes de empezar, lee con read_file los archivos de ese trabajo que tu tarea deba usar \
-             e intégralos tal como están, sin recrearlos.\n\n",
-            previous.join("\n")
+             e intégralos tal como están, sin recrearlos. Respeta sus decisiones. Si algo pendiente \
+             corresponde a tu tarea, hazlo.\n\n",
+            crate::handoff::render_all(&handoffs)
         ));
     }
     if !references.is_empty() {
@@ -517,8 +514,8 @@ fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutco
         ));
     }
     briefing.push_str(&format!(
-        "TU TAREA (haz solo esto y crea únicamente los archivos que pide):\n{}",
-        plan.tasks[index].task
+        "TU TAREA (haz solo esto y crea únicamente los archivos que pide):\n{}\n\n{}",
+        plan.tasks[index].task, crate::handoff::REPORT_RULES
     ));
     briefing
 }
@@ -545,23 +542,31 @@ pub async fn run_plan(
         let references = if agent.id == config.orchestrator.research_agent { Vec::new() } else { reference_files(workspace.root()) };
         let briefing = task_briefing(description, plan, i, &outcomes, &config.agents, &references);
         // El investigador solo escribe hojas de referencia, con el nombre en el que las buscan los demás
+        let mut files = Vec::new();
         let result = if agent.id == config.orchestrator.research_agent {
             match Workspace::new(workspace.root()) {
                 Ok(guarded) => {
                     let guarded = guarded.with_write_guard(is_reference_path, REFERENCE_ONLY_MESSAGE);
-                    agent.run(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file).await
+                    agent.run_tracked(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file, &mut files).await
                 }
                 Err(e) => Err(e),
             }
         } else {
-            agent.run(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file).await
+            agent.run_tracked(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file, &mut files).await
         };
         match &result {
             Ok(summary) => println!("{} {}", "✅".bright_green(), summary.trim()),
             Err(e) => println!("{} {:#}", "❌ La tarea falló:".bright_red(), e),
         }
+        if !files.is_empty() {
+            println!("{}", format!("   📄 Archivos: {}", files.join(", ")).bright_black());
+        }
         let failed = result.is_err();
-        outcomes.push(TaskOutcome { agent_name: agent.name.clone(), task: task.task.clone(), result });
+        let handoff = crate::handoff::Handoff::new(&agent.name, &task.task, &result, files);
+        if let Some(path) = log_file {
+            let _ = crate::chat_log::append(path, &format!("Handoff · {}", agent.name), &handoff.render());
+        }
+        outcomes.push(TaskOutcome { agent_name: agent.name.clone(), task: task.task.clone(), result, handoff });
 
         if failed && i + 1 < plan.tasks.len() && !approver.approve("La tarea anterior falló. ¿Continuar con las siguientes?") {
             break;
@@ -694,7 +699,7 @@ mod tests {
         assert!(briefing.contains("proyecto existente"));
         assert!(briefing.contains("index.html\ncss/styles.css"));
         assert!(briefing.contains("read_file"));
-        assert!(briefing.ends_with("Añade un pie a index.html"));
+        assert!(briefing.contains("Añade un pie a index.html\n\n") && briefing.ends_with(crate::handoff::REPORT_RULES));
     }
 
     #[test]
@@ -715,11 +720,16 @@ mod tests {
         assert!(!first.contains("index.html"), "no debe mostrar las tareas de otros agentes");
         assert!(first.contains("Después de ti trabajarán: codigo"));
 
-        let done = vec![TaskOutcome { agent_name: "textos".into(), task: plan.tasks[0].task.clone(), result: Ok("Creé textos/inicio.md".into()) }];
+        let result: Result<String> = Ok("Hecho: Creé textos/inicio.md\nDecisiones:\n- Tono cercano, de tú\nPendiente:\n- Falta el texto del pie".into());
+        let handoff = crate::handoff::Handoff::new("textos", &plan.tasks[0].task, &result, vec!["textos/inicio.md".into()]);
+        let done = vec![TaskOutcome { agent_name: "textos".into(), task: plan.tasks[0].task.clone(), result, handoff }];
         let second = task_briefing("Una landing", &plan, 1, &done, &agents(), &[]);
-        assert!(second.contains("Creé textos/inicio.md"));
+        assert!(second.contains("Hecho: Creé textos/inicio.md"));
+        assert!(second.contains("Archivos creados o modificados: textos/inicio.md"));
+        assert!(second.contains("- Tono cercano, de tú") && second.contains("- Falta el texto del pie"));
         assert!(second.contains("read_file"));
         assert!(!second.contains("Después de ti"));
-        assert!(second.ends_with("Crea index.html usando textos/inicio.md"));
+        assert!(second.contains("TU TAREA (haz solo esto y crea únicamente los archivos que pide):\nCrea index.html usando textos/inicio.md"));
+        assert!(second.ends_with(crate::handoff::REPORT_RULES));
     }
 }

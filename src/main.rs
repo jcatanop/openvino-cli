@@ -20,6 +20,7 @@ mod memory;
 mod data;
 mod audio;
 mod verify;
+mod handoff;
 
 use anyhow::Result;
 use std::io::{self, Write};

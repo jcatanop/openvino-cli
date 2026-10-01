@@ -32,7 +32,8 @@ Reglas:
 - Antes de modificar un archivo existente, léelo con read_file. write_file reemplaza el archivo completo.
 - Todas las rutas son relativas a la raíz del workspace.
 - Si una herramienta devuelve un error, corrige el problema y vuelve a intentarlo.
-- Cuando termines, responde sin llamar herramientas con un resumen breve de lo que hiciste, en español.";
+- Cuando termines, responde sin llamar herramientas con un resumen breve de lo que hiciste, en español \
+(con el formato que pida la tarea, si pide uno).";
 
 /// Se añade a las reglas de los agentes que pueden editar archivos por partes.
 const EDIT_RULES: &str = "- Para cambiar parte de un archivo existente usa edit_file, que sustituye un texto exacto por otro; \
@@ -267,6 +268,24 @@ impl Agent {
         approver: &mut dyn Approver,
         log_file: Option<&Path>,
     ) -> Result<String> {
+        let mut files = Vec::new();
+        self.run_tracked(client, model, workspace, task, vision_config, approver, log_file, &mut files).await
+    }
+
+    /// Como `run`, y anota en `files` los archivos que el agente creó o modificó (aunque luego falle),
+    /// para el handoff al siguiente agente.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_tracked(
+        &self,
+        client: &OllamaClient,
+        model: &str,
+        workspace: &Workspace,
+        task: &str,
+        vision_config: Option<&VisionConfig>,
+        approver: &mut dyn Approver,
+        log_file: Option<&Path>,
+        files: &mut Vec<String>,
+    ) -> Result<String> {
         let tool_definitions = tools::definitions_for(&self.tools);
         let mut messages = vec![
             AgentMessage::new("system", self.system_prompt()),
@@ -357,6 +376,12 @@ impl Agent {
                         }
                     } else if matches!(name.as_str(), "write_file" | "edit_file") && !out.starts_with("Error:") {
                         failed_commands.clear();
+                        if let Some(path) = arguments.get("path").and_then(|v| v.as_str()) {
+                            let path = crate::handoff::normalize_path(path);
+                            if !files.contains(&path) {
+                                files.push(path);
+                            }
+                        }
                     }
                     out
                 };
