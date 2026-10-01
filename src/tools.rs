@@ -21,11 +21,14 @@ pub trait Approver {
     fn approve(&mut self, description: &str) -> bool;
 }
 
+/// Regla de escritura de un workspace: el motivo del rechazo, o None si la ruta se puede escribir.
+pub type WriteGuard = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Carpeta de trabajo de los agentes. Ninguna herramienta puede leer ni escribir fuera de ella.
 pub struct Workspace {
     root: PathBuf,
-    /// Si está definido, solo se pueden escribir las rutas que acepta (con el mensaje de rechazo)
-    write_guard: Option<(fn(&str) -> bool, &'static str)>,
+    /// Reglas de escritura: cada una devuelve el motivo para rechazar una ruta, o None si la acepta
+    write_guards: Vec<WriteGuard>,
     /// Si está definido, devuelve el motivo para rechazar un comando (además de los bloqueos generales)
     command_guard: Option<fn(&str) -> Option<&'static str>>,
 }
@@ -35,7 +38,7 @@ impl Workspace {
         let root = root.into();
         fs::create_dir_all(&root)
             .with_context(|| format!("No se pudo crear el workspace {}", root.display()))?;
-        Ok(Self { root: root.canonicalize()?, write_guard: None, command_guard: None })
+        Ok(Self { root: root.canonicalize()?, write_guards: Vec::new(), command_guard: None })
     }
 
     /// Rechaza ciertos comandos (p. ej. los agentes de verificación no crean proyectos nuevos).
@@ -48,9 +51,9 @@ impl Workspace {
         if crate::project_state::is_state_path(path) {
             bail!("'{}' está en {}, la carpeta reservada del programa: los agentes no pueden escribir en ella", path, crate::project_state::STATE_DIR);
         }
-        if let Some((allowed, message)) = self.write_guard {
-            if !allowed(path) {
-                bail!("{} ('{}')", message, path);
+        for guard in &self.write_guards {
+            if let Some(reason) = guard(path) {
+                bail!("{} ('{}')", reason, path);
             }
         }
         Ok(())
@@ -85,8 +88,13 @@ impl Workspace {
     }
 
     /// Restringe qué archivos se pueden escribir (p. ej. el agente de pruebas solo escribe tests).
-    pub fn with_write_guard(mut self, allowed: fn(&str) -> bool, message: &'static str) -> Self {
-        self.write_guard = Some((allowed, message));
+    pub fn with_write_guard(self, allowed: fn(&str) -> bool, message: &'static str) -> Self {
+        self.with_write_check(move |path| (!allowed(path)).then(|| message.to_string()))
+    }
+
+    /// Añade una regla de escritura que puede depender del estado (p. ej. los lenguajes del proyecto).
+    pub fn with_write_check(mut self, check: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        self.write_guards.push(std::sync::Arc::new(check));
         self
     }
 

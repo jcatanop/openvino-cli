@@ -8,6 +8,7 @@
 use anyhow::Result;
 use colored::*;
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -323,6 +324,61 @@ pub fn project_generator(command: &str) -> Option<&'static str> {
 
 /// Rutas que el agente de pruebas puede escribir: solo archivos de tests. Así no "arregla" el
 /// código de producción (en una prueba real lo hizo y lo rompió); eso es trabajo del corrector.
+/// Lenguaje de un archivo de código o de un manifiesto. None para lo que no es código
+/// (HTML, CSS, SVG, Markdown, datos...).
+fn language_of(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    let by_name = match name.as_str() {
+        "cargo.toml" | "cargo.lock" => Some("Rust"),
+        "go.mod" | "go.sum" => Some("Go"),
+        "package.json" | "package-lock.json" | "tsconfig.json" => Some("JavaScript/TypeScript"),
+        "pyproject.toml" | "setup.py" | "requirements.txt" => Some("Python"),
+        "pom.xml" | "build.gradle" | "build.gradle.kts" => Some("Java/Kotlin"),
+        _ => None,
+    };
+    by_name.or_else(|| match path.extension()?.to_string_lossy().to_lowercase().as_str() {
+        "rs" => Some("Rust"),
+        "go" => Some("Go"),
+        "py" => Some("Python"),
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Some("JavaScript/TypeScript"),
+        "java" | "kt" | "kts" => Some("Java/Kotlin"),
+        "c" | "h" | "cpp" | "hpp" | "cc" => Some("C/C++"),
+        "rb" => Some("Ruby"),
+        "php" => Some("PHP"),
+        "cs" => Some("C#"),
+        "swift" => Some("Swift"),
+        _ => None,
+    })
+}
+
+/// Lenguajes que usa el proyecto, según sus archivos de código y manifiestos.
+pub fn project_languages(root: &Path) -> HashSet<&'static str> {
+    WalkDir::new(root).max_depth(6).into_iter().filter_entry(|e| !skipped(e)).filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| language_of(e.path()))
+        .collect()
+}
+
+/// Regla de escritura para la verificación: no se pueden crear archivos de lenguajes que el
+/// proyecto no usa (ni sus manifiestos).
+pub fn same_languages(languages: HashSet<&'static str>) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
+    move |path| {
+        let language = language_of(Path::new(path.trim()))?;
+        if languages.contains(language) {
+            return None;
+        }
+        let used = if languages.is_empty() {
+            "ningún lenguaje de programación".to_string()
+        } else {
+            let mut list: Vec<&str> = languages.iter().copied().collect();
+            list.sort();
+            list.join(", ")
+        };
+        Some(format!("El proyecto usa {} y la verificación no puede añadir {}: comprueba el proyecto con lo que ya tiene, \
+                      o informa de que no hay nada que comprobar", used, language))
+    }
+}
+
 pub fn is_test_path(path: &str) -> bool {
     let path = path.trim().trim_start_matches("./").to_lowercase();
     let in_test_dir = path.split('/').any(|part| matches!(part, "test" | "tests" | "__tests__" | "spec" | "specs"));
@@ -377,7 +433,9 @@ fn verification_briefing(description: &str, files: &str, team: &str, checks: &[C
     let checks_text = if planned.is_empty() { "(no se detectó ningún tipo de proyecto conocido)".to_string() } else { planned.join("\n") };
     let focus = match last_fix {
         None => "Comprueba si el proyecto funciona. Si no tiene tests, escribe una suite mínima con el framework que el \
-                 propio proyecto ya usa (o con la biblioteca estándar) y ejecútala.".to_string(),
+                 propio proyecto ya usa (o con la biblioteca estándar de su lenguaje) y ejecútala. No añadas otro lenguaje: \
+                 si el proyecto no tiene código que se pueda probar (por ejemplo, una web solo con HTML y CSS), dilo en tu \
+                 reporte en lugar de crear un programa para probarlo.".to_string(),
         Some(fix) => format!("El corrector acaba de aplicar estos cambios:\n{}\n\nVuelve a ejecutar las pruebas y reporta el \
                               resultado; escribe tests nuevos solo si faltan.", fix),
     };
@@ -425,6 +483,9 @@ pub async fn verify_project(
     let tests_agent = config.agents.iter().find(|a| a.id == settings.tests_agent);
     let fixer_agent = config.agents.iter().find(|a| a.id == settings.fixer_agent);
     let mut approved_checks = false;
+    // La verificación no puede cambiar el lenguaje del proyecto: con una web sin nada que comprobar,
+    // los modelos llegaron a crear Cargo.toml y tests en Rust para "verificarla"
+    let languages = project_languages(workspace.root());
     let mut last_fix: Option<String> = None;
     let mut outcome = VerificationOutcome { status: VerificationStatus::Unverifiable, cycles: 0, checks: Vec::new(), last_failure: None };
 
@@ -447,6 +508,7 @@ pub async fn verify_project(
             }
             let tests_workspace = Workspace::new(workspace.root())?
                 .with_write_guard(is_test_path, TESTS_ONLY_MESSAGE)
+                .with_write_check(same_languages(languages.clone()))
                 .with_command_guard(project_generator);
             match agent.run(client, model, &tests_workspace, &briefing, config.vision.as_ref(), approver, log_file).await {
                 Ok(report) => {
@@ -508,7 +570,9 @@ pub async fn verify_project(
             briefing.push_str(&format!("\n\nDOCUMENTACIÓN DE REFERENCIA (escrita al investigar las tecnologías del proyecto; \
                 síguela si el fallo tiene que ver con estas APIs):\n{}", notes));
         }
-        let fixer_workspace = Workspace::new(workspace.root())?.with_command_guard(project_generator);
+        let fixer_workspace = Workspace::new(workspace.root())?
+            .with_command_guard(project_generator)
+            .with_write_check(same_languages(languages.clone()));
         let mut fixed_files = Vec::new();
         let result = fixer.run_tracked(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file, crate::agent::RunOptions { require_files: false, handoff_report: true }, &mut fixed_files).await;
         match &result {
@@ -528,6 +592,24 @@ pub async fn verify_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_cannot_add_another_language() {
+        // Caso real: web estática sin index.html; la verificación creó Cargo.toml y tests en Rust
+        let dir = project("lenguajes_web", &[("design/logo.svg", "<svg/>"), ("styles.css", "body{}"), ("src/carta.txt", "Pizza")]);
+        let languages = project_languages(&dir);
+        assert!(languages.is_empty(), "{:?}", languages);
+        let check = same_languages(languages);
+        assert!(check("Cargo.toml").unwrap().contains("no puede añadir Rust"));
+        assert!(check("tests/carta_test.rs").is_some());
+        assert!(check("test_carta.py").is_some());
+        assert!(check("index.html").is_none() && check("styles.css").is_none(), "lo que no es código se puede escribir");
+
+        let dir = project("lenguajes_js", &[("index.html", "<p>"), ("script.js", "let x = 1;")]);
+        let check = same_languages(project_languages(&dir));
+        assert!(check("tests/script.test.js").is_none() && check("package.json").is_none());
+        assert!(check("tests/test_script.py").unwrap().contains("JavaScript/TypeScript"));
+    }
 
     fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("verify_test_{}_{}", name, std::process::id()));
