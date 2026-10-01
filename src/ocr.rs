@@ -119,6 +119,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_text_from_a_pdf_without_text_layer() {
+        let _inkscape = crate::vision::INKSCAPE_TEST_LOCK.lock().await;
         if !tools_available() {
             eprintln!("faltan tesseract, pdftoppm o inkscape; se omite la prueba");
             return;

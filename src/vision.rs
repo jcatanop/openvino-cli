@@ -82,6 +82,11 @@ fn render_dir() -> PathBuf {
     std::env::temp_dir().join(format!("ollama-cli-render-{}", std::process::id()))
 }
 
+/// Las pruebas que lanzan inkscape se ejecutan de una en una: dos instancias a la vez comparten su
+/// configuración de usuario y a veces una aborta (SIGABRT), lo que hacía fallar las pruebas al azar.
+#[cfg(test)]
+pub(crate) static INKSCAPE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) async fn render_to_png(path: &Path) -> Result<TempPng> {
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let dir = render_dir();
@@ -147,6 +152,7 @@ mod tests {
 
     #[tokio::test]
     async fn renders_svg_with_inkscape() {
+        let _inkscape = INKSCAPE_TEST_LOCK.lock().await;
         let ws = workspace("render");
         let svg = ws.root().join("logo.svg");
         std::fs::write(&svg, r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#D35400"/></svg>"##).unwrap();
