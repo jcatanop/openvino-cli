@@ -13,6 +13,13 @@ pub struct SavedConversation {
     pub last_updated: String,
     pub messages: Vec<Message>,
     pub message_count: usize,
+    /// Resumen de los mensajes antiguos (/compact): así /load no tiene que volver a calcularlo.
+    /// Las conversaciones guardadas antes no lo tienen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Cuántos de los primeros mensajes cubre el resumen
+    #[serde(default)]
+    pub summarized: usize,
 }
 
 pub struct ConversationManager {
@@ -33,6 +40,8 @@ impl ConversationManager {
         &self,
         model: &str,
         messages: &[Message],
+        summary: Option<&str>,
+        summarized: usize,
         name: Option<&str>,
     ) -> Result<PathBuf> {
         let filename = if let Some(custom_name) = name {
@@ -50,6 +59,8 @@ impl ConversationManager {
             last_updated: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             messages: messages.to_vec(),
             message_count: messages.len(),
+            summary: summary.map(String::from),
+            summarized: if summary.is_some() { summarized.min(messages.len()) } else { 0 },
         };
 
         let json = serde_json::to_string_pretty(&saved)?;
@@ -128,9 +139,25 @@ mod tests {
         assert!(!dir.exists(), "listar o cargar no debe crearla");
 
         let messages = vec![Message { role: "user".into(), content: "hola".into() }];
-        manager.save_conversation("modelo", &messages, Some("prueba")).unwrap();
+        manager.save_conversation("modelo", &messages, None, 0, Some("prueba")).unwrap();
         assert!(dir.join("prueba.json").exists());
         assert_eq!(manager.load_conversation("prueba").unwrap().messages.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_the_summary_and_reads_old_files_without_it() {
+        let dir = std::env::temp_dir().join(format!("conversaciones_resumen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let manager = ConversationManager::with_dir(&dir);
+        let messages: Vec<Message> = (0..4).map(|i| Message { role: "user".into(), content: format!("m{}", i) }).collect();
+        manager.save_conversation("modelo", &messages, Some("- hablamos de X"), 2, Some("con_resumen")).unwrap();
+        let saved = manager.load_conversation("con_resumen").unwrap();
+        assert_eq!((saved.summary.as_deref(), saved.summarized), (Some("- hablamos de X"), 2));
+        // Formato anterior, sin los campos nuevos
+        fs::write(dir.join("antigua.json"), r#"{"model":"m","created_at":"a","last_updated":"b","messages":[],"message_count":0}"#).unwrap();
+        let old = manager.load_conversation("antigua").unwrap();
+        assert_eq!((old.summary, old.summarized), (None, 0));
         let _ = fs::remove_dir_all(&dir);
     }
 }

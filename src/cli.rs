@@ -1864,20 +1864,24 @@ impl ModelCLI {
     }
 
     pub fn save_conversation(&self, name: Option<&str>) -> Result<PathBuf> {
-        self.conversation_manager.save_conversation(&self.model, &self.messages, name)
+        self.conversation_manager.save_conversation(&self.model, &self.messages, self.summary.as_deref(), self.summarized, name)
     }
 
     pub fn load_conversation(&mut self, name: &str) -> Result<()> {
         let saved = self.conversation_manager.load_conversation(name)?;
         
         self.messages = saved.messages;
-        self.summary = None;
-        self.summarized = 0;
+        // El resumen guardado evita volver a resumir los mensajes antiguos al cargar
+        self.summarized = saved.summarized.min(self.messages.len());
+        self.summary = saved.summary.filter(|_| self.summarized > 0);
         
         println!("{}", "✅ Conversación cargada exitosamente".bright_green());
         println!("{} {}", "📝 Modelo original:", saved.model.bright_cyan());
         println!("{} {}", "📅 Creada:", saved.created_at.bright_cyan());
         println!("{} {}", "💬 Mensajes:", saved.message_count.to_string().bright_cyan());
+        if self.summary.is_some() {
+            println!("{}", format!("🗜️  Con el resumen de los {} primeros mensajes", self.summarized).bright_black());
+        }
         
         if self.model != saved.model {
             println!("{}", format!("⚠️ La conversación fue creada con '{}' pero estás usando '{}'", saved.model, self.model).bright_yellow());
