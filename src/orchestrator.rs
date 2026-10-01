@@ -513,9 +513,11 @@ fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutco
             later.join(", ")
         ));
     }
+    // La tarea va al final: si el formato de la respuesta queda lo último, los modelos pequeños
+    // escriben directamente el informe sin usar las herramientas
     briefing.push_str(&format!(
-        "TU TAREA (haz solo esto y crea únicamente los archivos que pide):\n{}\n\n{}",
-        plan.tasks[index].task, crate::handoff::REPORT_RULES
+        "{}\n\nTU TAREA (haz solo esto y crea únicamente los archivos que pide):\n{}",
+        crate::handoff::REPORT_RULES, plan.tasks[index].task
     ));
     briefing
 }
@@ -547,12 +549,12 @@ pub async fn run_plan(
             match Workspace::new(workspace.root()) {
                 Ok(guarded) => {
                     let guarded = guarded.with_write_guard(is_reference_path, REFERENCE_ONLY_MESSAGE);
-                    agent.run_tracked(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file, &mut files).await
+                    agent.run_tracked(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file, true, &mut files).await
                 }
                 Err(e) => Err(e),
             }
         } else {
-            agent.run_tracked(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file, &mut files).await
+            agent.run_tracked(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file, true, &mut files).await
         };
         match &result {
             Ok(summary) => println!("{} {}", "✅".bright_green(), summary.trim()),
@@ -699,7 +701,7 @@ mod tests {
         assert!(briefing.contains("proyecto existente"));
         assert!(briefing.contains("index.html\ncss/styles.css"));
         assert!(briefing.contains("read_file"));
-        assert!(briefing.contains("Añade un pie a index.html\n\n") && briefing.ends_with(crate::handoff::REPORT_RULES));
+        assert!(briefing.ends_with("Añade un pie a index.html") && briefing.contains(crate::handoff::REPORT_RULES));
     }
 
     #[test]
@@ -729,7 +731,7 @@ mod tests {
         assert!(second.contains("- Tono cercano, de tú") && second.contains("- Falta el texto del pie"));
         assert!(second.contains("read_file"));
         assert!(!second.contains("Después de ti"));
-        assert!(second.contains("TU TAREA (haz solo esto y crea únicamente los archivos que pide):\nCrea index.html usando textos/inicio.md"));
-        assert!(second.ends_with(crate::handoff::REPORT_RULES));
+        assert!(second.contains(crate::handoff::REPORT_RULES));
+        assert!(second.ends_with("TU TAREA (haz solo esto y crea únicamente los archivos que pide):\nCrea index.html usando textos/inicio.md"));
     }
 }

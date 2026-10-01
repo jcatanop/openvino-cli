@@ -14,7 +14,8 @@ const MAX_FILES: usize = 30;
 /// Formato de la respuesta final que se pide en las tareas de un equipo (orquestador y corrector).
 /// No va en las reglas comunes: el analista de datos responde al usuario y el agente de pruebas
 /// tiene su propio formato (ESTADO: OK | FALLOS).
-pub const REPORT_RULES: &str = "FORMATO DE TU RESPUESTA FINAL: cuando termines, responde sin llamar herramientas, en español, con estas tres secciones:
+pub const REPORT_RULES: &str = "Primero haz tu tarea con las herramientas: crea o modifica los archivos con write_file o edit_file. \
+Solo cuando estén escritos, responde sin llamar herramientas, en español, con estas tres secciones:
 Hecho: lo que hiciste, en una o dos frases.
 Decisiones:
 - cada decisión que el siguiente agente deba respetar (nombres, estructura, colores, versiones...)
@@ -65,8 +66,13 @@ fn section_header(line: &str) -> Option<(Section, String)> {
     None
 }
 
+/// Quita las viñetas del principio ("- ", "* ", "• ", también repetidas: "- - nada").
+fn strip_bullets(item: &str) -> &str {
+    item.trim().trim_start_matches(|c: char| matches!(c, '-' | '*' | '•') || c.is_whitespace())
+}
+
 fn is_nothing(item: &str) -> bool {
-    matches!(item.trim().trim_end_matches('.').to_lowercase().as_str(), "nada" | "ninguno" | "ninguna" | "no" | "n/a" | "-" | "")
+    matches!(strip_bullets(item).trim_end_matches('.').to_lowercase().as_str(), "nada" | "ninguno" | "ninguna" | "no" | "n/a" | "")
 }
 
 /// Separa la respuesta final de un agente en (hecho, decisiones, pendiente). Si no usa las
@@ -81,6 +87,7 @@ pub fn parse_report(text: &str) -> (String, Vec<String>, Vec<String>) {
         if let Some((section, rest)) = section_header(line) {
             found_header = true;
             current = Some(section);
+            let rest = strip_bullets(&rest).to_string();
             if !rest.is_empty() {
                 match section {
                     Section::Done => done.push(rest),
@@ -95,7 +102,7 @@ pub fn parse_report(text: &str) -> (String, Vec<String>, Vec<String>) {
         if trimmed.is_empty() {
             continue;
         }
-        let item = trimmed.trim_start_matches(['-', '*', '•']).trim().to_string();
+        let item = strip_bullets(trimmed).to_string();
         match current {
             Some(Section::Decisions) if !is_nothing(&item) => decisions.push(item),
             Some(Section::Pending) if !is_nothing(&item) => pending.push(item),
@@ -189,6 +196,14 @@ mod tests {
         assert_eq!(done, "Creé la página con la carta.");
         assert_eq!(decisions, vec!["Color principal #E67E22", "Fuente: Lora"]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn nothing_pending_in_any_bullet_style() {
+        // Formatos reales de qwen2.5-coder: "Pendiente: - nada" y "- - nada"
+        assert!(parse_report("Hecho: x\nPendiente: - nada").2.is_empty());
+        assert!(parse_report("Hecho: x\nPendiente:\n- - nada").2.is_empty());
+        assert_eq!(parse_report("Hecho: x\nPendiente: - revisar el pie").2, vec!["revisar el pie"]);
     }
 
     #[test]

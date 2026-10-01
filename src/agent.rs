@@ -20,6 +20,8 @@ const MAX_STEPS: usize = 25;
 const MAX_REVIEWS_PER_FILE: usize = 2;
 /// Veces seguidas que se le pide al modelo que repita una llamada mal formada
 const MAX_MALFORMED_REPLIES: usize = 2;
+/// Veces que se le pide a un agente del equipo que escriba los archivos antes de dar la tarea por fallida
+const MAX_NO_FILE_REPLIES: usize = 2;
 pub const AGENTS_FILE: &str = "./agents.toml";
 /// Configuración por defecto, usada si no existe agents.toml
 pub(crate) const DEFAULT_AGENTS: &str = include_str!("../agents.toml");
@@ -269,11 +271,12 @@ impl Agent {
         log_file: Option<&Path>,
     ) -> Result<String> {
         let mut files = Vec::new();
-        self.run_tracked(client, model, workspace, task, vision_config, approver, log_file, &mut files).await
+        self.run_tracked(client, model, workspace, task, vision_config, approver, log_file, false, &mut files).await
     }
 
     /// Como `run`, y anota en `files` los archivos que el agente creó o modificó (aunque luego falle),
-    /// para el handoff al siguiente agente.
+    /// para el handoff al siguiente agente. Con `require_files`, una respuesta final sin haber escrito
+    /// ningún archivo no se acepta: los modelos pequeños a veces describen el trabajo sin hacerlo.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_tracked(
         &self,
@@ -284,8 +287,11 @@ impl Agent {
         vision_config: Option<&VisionConfig>,
         approver: &mut dyn Approver,
         log_file: Option<&Path>,
+        require_files: bool,
         files: &mut Vec<String>,
     ) -> Result<String> {
+        let can_write = self.tools.iter().any(|t| t == "write_file" || t == "edit_file");
+        let mut no_file_replies = 0;
         let tool_definitions = tools::definitions_for(&self.tools);
         let mut messages = vec![
             AgentMessage::new("system", self.system_prompt()),
@@ -329,6 +335,19 @@ impl Agent {
                         "Error: tu llamada a '{}' no es JSON válido y no se ejecutó. Repítela como JSON válido: los textos van entre \
                          comillas dobles, con los saltos de línea escritos como \\n y las comillas como \\\". No uses r#\"...\"#, \
                          comillas triples ni comillas invertidas.", tool)));
+                    continue;
+                }
+                if require_files && can_write && files.is_empty() {
+                    no_file_replies += 1;
+                    if no_file_replies > MAX_NO_FILE_REPLIES {
+                        bail!("El agente terminó sin crear ni modificar ningún archivo (se le pidió {} veces que usara write_file)", MAX_NO_FILE_REPLIES);
+                    }
+                    println!("{}", "   ↳ Respondió sin haber escrito ningún archivo; se le pide que use write_file".bright_black());
+                    messages.push(reply);
+                    messages.push(AgentMessage::new("user",
+                        "Todavía no has creado ni modificado ningún archivo, así que tu tarea no está hecha: describirla no la aplica. \
+                         Llama ahora a write_file (o edit_file) para crear los archivos que pide tu tarea. Cuando estén escritos, \
+                         responde con el resumen final."));
                     continue;
                 }
                 return Ok(reply.content);
@@ -505,7 +524,15 @@ fn tool_calls_from_json(text: &str) -> Vec<ToolCall> {
     values.into_iter()
         .flat_map(|v| match v {
             Value::Array(items) => items,
+            // {"tool_calls": [...]}: gemma4 a veces escribe así sus llamadas como texto
+            Value::Object(ref map) if map.get("tool_calls").is_some_and(Value::is_array) =>
+                map["tool_calls"].as_array().cloned().unwrap_or_default(),
             other => vec![other],
+        })
+        // {"function": {"name", "arguments"}}: forma de la API de Ollama y de OpenAI
+        .map(|v| match v.get("function") {
+            Some(function) if function.get("name").is_some() => function.clone(),
+            _ => v,
         })
         .filter_map(|v| {
             let name = v.get("name")?.as_str()?.to_string();
@@ -667,6 +694,20 @@ mod tests {
     fn parses_tool_call_written_as_text() {
         let calls = parse_text_tool_calls("{\n  \"name\": \"list_files\",\n  \"arguments\": {\n    \"path\": \"src\"\n  }\n}");
         assert_eq!(calls, vec![ToolCall { function: FunctionCall { name: "list_files".into(), arguments: json!({ "path": "src" }) } }]);
+    }
+
+    #[test]
+    fn parses_tool_calls_wrapped_in_a_tool_calls_object() {
+        // Forma real de gemma4 contra ov-serve, y la de la API de Ollama/OpenAI con "function"
+        let gemma = "{\n  \"tool_calls\": [\n    {\"name\": \"write_file\", \"arguments\": {\"path\": \"carta.txt\", \"content\": \"Antipasti\\nBruschetta\"}}\n  ]\n}";
+        let calls = parse_text_tool_calls(gemma);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "write_file");
+        assert_eq!(calls[0].function.arguments["path"], "carta.txt");
+        let openai = r#"{"tool_calls": [{"function": {"name": "read_file", "arguments": "{\"path\": \"a.txt\"}"}}]}"#;
+        let calls = parse_text_tool_calls(openai);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments["path"], "a.txt");
     }
 
     #[test]
