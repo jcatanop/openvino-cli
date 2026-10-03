@@ -308,6 +308,30 @@ pub fn history_section(history: Option<&str>) -> String {
     }
 }
 
+/// Proyecto de `projects` que se menciona en el texto ("revisa frases-motivacionales y...",
+/// "en sazon-app/index.html..."). Si se mencionan varios, el primero que aparece.
+pub fn mentioned_project(text: &str, projects: &[String]) -> Option<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        .find(|word| projects.iter().any(|p| p == word))
+        .map(String::from)
+}
+
+/// Instrucciones para un agente que trabaja dentro de un proyecto existente (/agent).
+pub fn existing_project_briefing(project: &ProjectSnapshot, task: &str) -> String {
+    const MAX_FILES: usize = 80;
+    let mut files: Vec<&str> = project.files.iter().take(MAX_FILES).map(String::as_str).collect();
+    let more = project.files.len().saturating_sub(MAX_FILES);
+    let extra = if more > 0 { format!("\n(y {} archivos más)", more) } else { String::new() };
+    files.sort();
+    format!(
+        "Trabajas en el proyecto existente '{}'. Las rutas son relativas a su carpeta: escribe 'index.html', no '{}/index.html'.\n\n\
+         Archivos actuales:\n{}{}{}\n\n\
+         Antes de modificar un archivo, léelo con read_file y conserva lo que no haya que cambiar (para cambios pequeños usa \
+         edit_file). No crees un proyecto nuevo ni cambies de tecnología.\n\nTAREA:\n{}",
+        project.folder, project.folder, files.join("\n"), extra, history_section(project.history.as_deref()), task
+    )
+}
+
 /// Proyecto existente al que se refiere la petición: "carpeta: cambios", o "carpeta cambios" si la
 /// primera palabra es el nombre de una carpeta de `projects`.
 pub fn split_project_reference<'a>(input: &'a str, projects: &[String]) -> Option<(&'a str, &'a str)> {
@@ -323,7 +347,7 @@ pub fn split_project_reference<'a>(input: &'a str, projects: &[String]) -> Optio
 
 /// Regla de escritura de /project: las rutas son relativas a la carpeta del proyecto, así que
 /// "<carpeta>/index.html" crearía una subcarpeta con el mismo nombre (salvo que ya exista).
-fn without_folder_prefix(root: std::path::PathBuf, folder: String) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
+pub fn without_folder_prefix(root: std::path::PathBuf, folder: String) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
     move |path| {
         let path = path.trim().trim_start_matches("./");
         let rest = path.strip_prefix(&format!("{}/", folder))?;
@@ -716,6 +740,16 @@ mod tests {
         // Un proyecto nuevo cuya primera palabra no es una carpeta sigue siendo nuevo
         assert_eq!(split_project_reference("Una web de frases motivacionales", &projects), None);
         assert_eq!(split_project_reference("frases-motivacionales", &projects), None, "sin cambios no hay nada que hacer");
+    }
+
+    #[test]
+    fn finds_the_project_mentioned_in_an_agent_task() {
+        let projects = vec!["frases-motivacionales".to_string(), "sazon-app".to_string()];
+        // Caso real del usuario
+        assert_eq!(mentioned_project("revisar el proyecto frases-motivacionales. Incluye un boton", &projects).as_deref(), Some("frases-motivacionales"));
+        assert_eq!(mentioned_project("En sazon-app/index.html cambia el color", &projects).as_deref(), Some("sazon-app"));
+        assert_eq!(mentioned_project("crea un script que sume dos números", &projects), None);
+        assert_eq!(mentioned_project("frases motivacionales nuevas", &projects), None, "solo el nombre exacto de la carpeta");
     }
 
     #[test]

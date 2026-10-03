@@ -780,6 +780,8 @@ Para un cambio pequeño en un solo archivo, también puedes usar directamente un
 /agent codigo En sazon-app/index.html cambia el color del botón por el color primario de css/styles.css
 ```
 
+Si la tarea nombra un proyecto de `./workspace` (`/agent codigo revisa frases-motivacionales y añade un botón`), el agente trabaja **dentro de ese proyecto**: recibe su lista de archivos y su historial, con la indicación de leer antes de modificar y de no crear un proyecto nuevo. Si no nombra ninguno, trabaja en `./workspace`.
+
 Si el agente contesta describiendo lo que va a hacer ("Plan: 1. listar archivos…") sin usar ninguna herramienta, se le pide que actúe (hasta dos veces). Al terminar se listan los archivos que creó o modificó.
 
 Recomendaciones:

@@ -1362,14 +1362,34 @@ impl ModelCLI {
         self.ensure_model_installed(&model, &agent.name).await?;
         self.ensure_vision_installed(&config, std::slice::from_ref(agent)).await?;
 
-        let workspace = Workspace::new(WORKSPACE_DIR)?;
-        println!("{}", format!("🤖 {} con {} en {}", agent.name, model, workspace.root().display()).bright_green());
+        // Si la tarea nombra un proyecto de ./workspace, el agente trabaja dentro de él, con su lista de
+        // archivos y su historial: sin eso, los modelos pequeños no miran el proyecto e inventan otro
+        let project = orchestrator::mentioned_project(task, &existing_projects())
+            .and_then(|folder| {
+                let dir = Path::new(WORKSPACE_DIR).join(&folder);
+                let snapshot = orchestrator::snapshot(&folder, &Workspace::new(&dir).ok()?).ok()?;
+                Some((dir, snapshot))
+            });
+        let (workspace, briefing) = match &project {
+            Some((dir, snapshot)) => {
+                let workspace = Workspace::new(dir)?
+                    .with_write_check(orchestrator::without_folder_prefix(Workspace::new(dir)?.root().to_path_buf(), snapshot.folder.clone()));
+                println!("{}", format!("🤖 {} con {} en el proyecto workspace/{} ({} archivos)", agent.name, model, snapshot.folder,
+                    snapshot.files.len()).bright_green());
+                (workspace, orchestrator::existing_project_briefing(snapshot, task))
+            }
+            None => {
+                let workspace = Workspace::new(WORKSPACE_DIR)?;
+                println!("{}", format!("🤖 {} con {} en {}", agent.name, model, workspace.root().display()).bright_green());
+                (workspace, task.to_string())
+            }
+        };
         println!("{}", "   Te pediré confirmación antes de escribir archivos o ejecutar comandos.".bright_black());
         self.append_to_log(&format!("Usuario (/agent {})", agent.id), task)?;
 
         let options = crate::agent::RunOptions { require_tool_use: true, ..Default::default() };
         let mut files = Vec::new();
-        let summary = agent.run_tracked(&self.client, &model, &workspace, task, config.vision.as_ref(), &mut ConsoleApprover::new(),
+        let summary = agent.run_tracked(&self.client, &model, &workspace, &briefing, config.vision.as_ref(), &mut ConsoleApprover::new(),
             Some(&self.log_file), options, &mut files).await?;
         println!("\n{} {}", format!("{}:", agent.name).bright_blue(), summary);
         if !files.is_empty() {

@@ -526,10 +526,41 @@ pub(crate) fn parse_text_tool_calls(content: &str) -> Vec<ToolCall> {
     }
     // 2. Texto con bloques de código o <tool_call> intercalados (qwen2.5-coder lo hace a menudo)
     let blocks = regex::Regex::new(r"(?s)```(?:json)?\s*(.*?)```|<tool_call>(.*?)</tool_call>").unwrap();
-    blocks.captures_iter(content)
+    let calls: Vec<ToolCall> = blocks.captures_iter(content)
         .filter_map(|c| c.get(1).or_else(|| c.get(2)))
         .flat_map(|m| tool_calls_from_json(m.as_str().trim()))
-        .collect()
+        .collect();
+    if !calls.is_empty() {
+        return calls;
+    }
+    // 3. Un objeto JSON suelto después de un párrafo, sin bloque de código (gemma4 lo hace):
+    //    "Revisaré el archivo.\n\n{\"tool_call\": {\"name\": \"read_file\", ...}}"
+    embedded_json_calls(content)
+}
+
+/// Llamadas en objetos JSON que empiezan en una línea propia dentro de un texto. Solo cuentan los
+/// que nombran una herramienta conocida (lo valida `tool_calls_from_json`).
+fn embedded_json_calls(content: &str) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let mut offset = 0;
+    while let Some(found) = content[offset..].find("\n{") {
+        let start = offset + found + 1;
+        let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(value)) => {
+                let end = start + values.byte_offset();
+                calls.extend(tool_calls_from_json(&value.to_string()));
+                offset = end;
+            }
+            _ => {
+                // Puede tener saltos de línea literales dentro de las cadenas: se repara hasta el final
+                let repaired = tool_calls_from_json(content[start..].trim_end().trim_end_matches("<turn|>"));
+                calls.extend(repaired);
+                break;
+            }
+        }
+    }
+    calls
 }
 
 /// Nombre de la herramienta si el texto parece una llamada (`"name": "write_file"`) que no se pudo leer.
@@ -581,9 +612,10 @@ fn tool_calls_from_json(text: &str) -> Vec<ToolCall> {
     values.into_iter()
         .flat_map(|v| match v {
             Value::Array(items) => items,
-            // {"tool_calls": [...]}: gemma4 a veces escribe así sus llamadas como texto
+            // {"tool_calls": [...]} y {"tool_call": {...}}: gemma4 a veces escribe así sus llamadas como texto
             Value::Object(ref map) if map.get("tool_calls").is_some_and(Value::is_array) =>
                 map["tool_calls"].as_array().cloned().unwrap_or_default(),
+            Value::Object(ref map) if map.get("tool_call").is_some_and(Value::is_object) => vec![map["tool_call"].clone()],
             other => vec![other],
         })
         // {"function": {"name", "arguments"}}: forma de la API de Ollama y de OpenAI
@@ -751,6 +783,24 @@ mod tests {
     fn parses_tool_call_written_as_text() {
         let calls = parse_text_tool_calls("{\n  \"name\": \"list_files\",\n  \"arguments\": {\n    \"path\": \"src\"\n  }\n}");
         assert_eq!(calls, vec![ToolCall { function: FunctionCall { name: "list_files".into(), arguments: json!({ "path": "src" }) } }]);
+    }
+
+    #[test]
+    fn parses_a_bare_json_call_after_a_paragraph() {
+        // Respuesta real de gemma4 contra ov-serve, con el envoltorio "tool_call" en singular
+        let text = "Revisaré la lectura de `frases-motivacionales/script.js` usando un formato JSON válido.\n\n{\n  \"tool_call\": {\n    \"name\": \"read_file\",\n    \"arguments\": {\n      \"path\": \"frases-motivacionales/script.js\"\n    }\n  }\n}<turn|>";
+        let calls = parse_text_tool_calls(text);
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        assert_eq!(calls[0].function.name, "read_file");
+        assert_eq!(calls[0].function.arguments["path"], "frases-motivacionales/script.js");
+        // Con saltos de línea literales dentro del contenido
+        let text = "Escribo el archivo:\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.txt\", \"content\": \"línea 1\nlínea 2\"}}";
+        let calls = parse_text_tool_calls(text);
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        assert_eq!(calls[0].function.arguments["content"], "línea 1\nlínea 2");
+        // Un JSON que no nombra una herramienta no es una llamada
+        assert!(parse_text_tool_calls("La configuración queda así:\n{\"name\": \"Ana\", \"edad\": 3}").is_empty());
+        assert!(parse_text_tool_calls("Texto normal sin llaves").is_empty());
     }
 
     #[test]
