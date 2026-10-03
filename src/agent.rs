@@ -22,6 +22,8 @@ const MAX_REVIEWS_PER_FILE: usize = 2;
 const MAX_MALFORMED_REPLIES: usize = 2;
 /// Veces que se le pide a un agente del equipo que escriba los archivos antes de dar la tarea por fallida
 const MAX_NO_FILE_REPLIES: usize = 2;
+/// Veces que se le pide a un agente que use las herramientas antes de aceptar su respuesta tal cual
+const MAX_NO_TOOL_REPLIES: usize = 2;
 pub const AGENTS_FILE: &str = "./agents.toml";
 /// Configuración por defecto, usada si no existe agents.toml
 pub(crate) const DEFAULT_AGENTS: &str = include_str!("../agents.toml");
@@ -290,7 +292,10 @@ impl Agent {
         files: &mut Vec<String>,
     ) -> Result<String> {
         let require_files = options.require_files;
+        let mut tools_used = 0;
+        let mut no_tool_replies = 0;
         let can_write = self.tools.iter().any(|t| t == "write_file" || t == "edit_file");
+        let can_use_tools = !self.tools.is_empty();
         let mut no_file_replies = 0;
         let tool_definitions = tools::definitions_for(&self.tools);
         let mut messages = vec![
@@ -350,6 +355,17 @@ impl Agent {
                          responde con el resumen final."));
                     continue;
                 }
+                // /agent: "Plan: 1. listar archivos... Voy a empezar" sin llamar a nada no es una respuesta
+                if options.require_tool_use && can_use_tools && tools_used == 0 && no_tool_replies < MAX_NO_TOOL_REPLIES {
+                    no_tool_replies += 1;
+                    println!("{}", "   ↳ Respondió sin usar ninguna herramienta; se le pide que actúe".bright_black());
+                    messages.push(reply);
+                    messages.push(AgentMessage::new("user",
+                        "Todavía no has usado ninguna herramienta: describir lo que vas a hacer no lo hace. Empieza ahora \
+                         llamando a la primera herramienta que necesites (por ejemplo list_files o read_file) y sigue hasta \
+                         terminar la tarea. Si la tarea no necesita herramientas, repite tu respuesta final."));
+                    continue;
+                }
                 if options.handoff_report && !crate::handoff::has_sections(&reply.content) {
                     let content = reply.content.clone();
                     messages.push(reply);
@@ -362,6 +378,7 @@ impl Agent {
             }
 
             malformed_replies = 0;
+            tools_used += reply.tool_calls.len();
             let calls = reply.tool_calls.clone();
             messages.push(reply);
             for call in calls {
@@ -449,6 +466,9 @@ pub struct RunOptions {
     pub require_files: bool,
     /// Al terminar, pedir el informe para el siguiente agente (ver `handoff::REPORT_REQUEST`)
     pub handoff_report: bool,
+    /// Una respuesta final sin haber usado ninguna herramienta se devuelve al modelo (como mucho
+    /// `MAX_NO_TOOL_REPLIES` veces): con /agent, los modelos a veces describen su plan y se paran
+    pub require_tool_use: bool,
 }
 
 fn normalize_command(command: &str) -> String {

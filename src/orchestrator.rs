@@ -27,6 +27,8 @@ archivos está ese trabajo previo y cómo usarlo.
 crea la estructura escribiendo sus archivos, nunca con generadores interactivos (create-react-app, npm create, cargo new).
 - Si el usuario pide tests, van en la misma tarea que el código que prueban.
 - 'carpeta' es un nombre corto para la carpeta del proyecto, en minúsculas y con guiones (p. ej. sincronizador-carpetas).
+- Las rutas de las tareas son relativas a la carpeta del proyecto: no las empieces por el nombre de la carpeta \
+(escribe 'index.html', no '<carpeta>/index.html').
 - Escribe las tareas en español.";
 
 const ANALYSIS_PROMPT: &str = "Analizas la petición de un proyecto de software antes de planificarlo. Responde en JSON:
@@ -306,6 +308,32 @@ pub fn history_section(history: Option<&str>) -> String {
     }
 }
 
+/// Proyecto existente al que se refiere la petición: "carpeta: cambios", o "carpeta cambios" si la
+/// primera palabra es el nombre de una carpeta de `projects`.
+pub fn split_project_reference<'a>(input: &'a str, projects: &[String]) -> Option<(&'a str, &'a str)> {
+    if let Some(found) = split_folder_prefix(input) {
+        return Some(found);
+    }
+    let input = input.trim();
+    let (first, rest) = input.split_once(char::is_whitespace)?;
+    let folder = first.trim_end_matches(['/', ',', '.']);
+    let rest = rest.trim();
+    (!rest.is_empty() && projects.iter().any(|p| p == folder)).then_some((folder, rest))
+}
+
+/// Regla de escritura de /project: las rutas son relativas a la carpeta del proyecto, así que
+/// "<carpeta>/index.html" crearía una subcarpeta con el mismo nombre (salvo que ya exista).
+fn without_folder_prefix(root: std::path::PathBuf, folder: String) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
+    move |path| {
+        let path = path.trim().trim_start_matches("./");
+        let rest = path.strip_prefix(&format!("{}/", folder))?;
+        if root.join(&folder).is_dir() {
+            return None;
+        }
+        Some(format!("Las rutas son relativas a la carpeta del proyecto '{}': escribe '{}' en lugar de '{}'", folder, rest, path))
+    }
+}
+
 /// "carpeta: cambios" → Some((carpeta, cambios)) si lo anterior a ':' es una sola palabra.
 /// Así una descripción de proyecto nuevo que contenga ':' no se confunde con una carpeta.
 pub fn split_folder_prefix(input: &str) -> Option<(&str, &str)> {
@@ -537,7 +565,7 @@ fn task_briefing(description: &str, plan: &Plan, index: usize, done: &[TaskOutco
 }
 
 /// Las tareas del plan deben escribir archivos y dejan un informe para el resto del equipo.
-const TEAM_TASK: crate::agent::RunOptions = crate::agent::RunOptions { require_files: true, handoff_report: true };
+const TEAM_TASK: crate::agent::RunOptions = crate::agent::RunOptions { require_files: true, handoff_report: true, require_tool_use: false };
 
 /// Ejecuta las tareas del plan en orden, cada una con su agente, dentro de la carpeta del proyecto.
 pub async fn run_plan(
@@ -562,16 +590,19 @@ pub async fn run_plan(
         let briefing = task_briefing(description, plan, i, &outcomes, &config.agents, &references);
         // El investigador solo escribe hojas de referencia, con el nombre en el que las buscan los demás
         let mut files = Vec::new();
-        let result = if agent.id == config.orchestrator.research_agent {
-            match Workspace::new(workspace.root()) {
-                Ok(guarded) => {
-                    let guarded = guarded.with_write_guard(is_reference_path, REFERENCE_ONLY_MESSAGE);
-                    agent.run_tracked(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file, TEAM_TASK, &mut files).await
-                }
-                Err(e) => Err(e),
+        let no_prefix = without_folder_prefix(workspace.root().to_path_buf(), plan.folder.clone());
+        let result = match Workspace::new(workspace.root()) {
+            Ok(guarded) => {
+                let guarded = guarded.with_write_check(no_prefix);
+                // El investigador solo escribe hojas de referencia, con el nombre en el que las buscan los demás
+                let guarded = if agent.id == config.orchestrator.research_agent {
+                    guarded.with_write_guard(is_reference_path, REFERENCE_ONLY_MESSAGE)
+                } else {
+                    guarded
+                };
+                agent.run_tracked(client, model, &guarded, &briefing, config.vision.as_ref(), approver, log_file, TEAM_TASK, &mut files).await
             }
-        } else {
-            agent.run_tracked(client, model, workspace, &briefing, config.vision.as_ref(), approver, log_file, TEAM_TASK, &mut files).await
+            Err(e) => Err(e),
         };
         match &result {
             Ok(summary) => println!("{} {}", "✅".bright_green(), summary.trim()),
@@ -671,6 +702,35 @@ mod tests {
         let section = history_section(project.history.as_deref());
         assert!(section.contains("HISTORIAL DEL PROYECTO") && section.contains("Web de la carta"));
         assert!(section.contains("Diseño: Logo → logo.svg") && section.contains("naranja #E67E22"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recognizes_existing_projects_with_or_without_colon() {
+        let projects = vec!["frases-motivacionales".to_string(), "sazon-app".to_string()];
+        // Caso real: el usuario escribió la carpeta sin ':'
+        assert_eq!(split_project_reference("frases-motivacionales Incluye un botón que cambie la frase", &projects),
+            Some(("frases-motivacionales", "Incluye un botón que cambie la frase")));
+        assert_eq!(split_project_reference("sazon-app: añade un pie", &projects), Some(("sazon-app", "añade un pie")));
+        assert_eq!(split_project_reference("sazon-app/ añade un pie", &projects), Some(("sazon-app", "añade un pie")));
+        // Un proyecto nuevo cuya primera palabra no es una carpeta sigue siendo nuevo
+        assert_eq!(split_project_reference("Una web de frases motivacionales", &projects), None);
+        assert_eq!(split_project_reference("frases-motivacionales", &projects), None, "sin cambios no hay nada que hacer");
+    }
+
+    #[test]
+    fn rejects_paths_that_repeat_the_project_folder() {
+        let dir = std::env::temp_dir().join(format!("orq_prefijo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = without_folder_prefix(dir.clone(), "frases".into());
+        // Caso real: los archivos acabaron en frases/frases/index.html
+        assert!(check("frases/index.html").unwrap().contains("escribe 'index.html'"));
+        assert!(check("./frases/js/app.js").is_some());
+        assert!(check("index.html").is_none() && check("frases.json").is_none());
+        // Si el proyecto ya tiene esa subcarpeta, se puede seguir usando
+        std::fs::create_dir_all(dir.join("frases")).unwrap();
+        assert!(check("frases/index.html").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

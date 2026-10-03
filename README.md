@@ -149,7 +149,7 @@ Instalaciones opcionales, desde el propio programa (cada una pide confirmación 
 | `/agents` | Lista los agentes configurados y si su modelo está instalado |
 | `/agent [id] <tarea>` | Encarga una tarea a un agente; sin `id`, usa el primero de `agents.toml` |
 | `/project <descripción>` | El orquestador planifica un proyecto nuevo y lo reparte entre los agentes |
-| `/project <carpeta>: <cambios>` | Aplica cambios a un proyecto existente de `./workspace` |
+| `/project <carpeta> <cambios>` | Aplica cambios a un proyecto existente de `./workspace` (también vale `<carpeta>: <cambios>`) |
 | `/council [consejo] <idea>` | Un consejo con varios roles analiza y debate una idea (`/council` solo: lista los consejos) |
 | `/set_agents` | Prueba los modelos locales y asigna el más adecuado a cada rol |
 | **Skills** | |
@@ -753,7 +753,7 @@ fixer_agent = "fixer"   # agente que corrige los fallos
 
 ## Seguir trabajando en un proyecto existente
 
-Para pedir cambios sobre un proyecto que ya está en `./workspace`, pon el nombre de su carpeta seguido de `:` y los cambios:
+Para pedir cambios sobre un proyecto que ya está en `./workspace`, pon el nombre de su carpeta y los cambios, con o sin `:` detrás de la carpeta:
 
 ```
 /project sazon-app: Añade al final de index.html un pie de página con el correo de contacto
@@ -767,7 +767,10 @@ Para pedir cambios sobre un proyecto que ya está en `./workspace`, pon el nombr
 
 Cómo se interpreta lo que escribes:
 
+- Si la **primera palabra** es el nombre de una carpeta de `./workspace`, se continúa ese proyecto (`/project sazon-app Añade un pie`).
 - Si lo que va antes de `:` es **una sola palabra**, se trata como el nombre de una carpeta. Si esa carpeta no existe, el programa lo avisa y lista los proyectos que hay.
+- Si describes un proyecto nuevo y el orquestador le da el nombre de una carpeta que ya existe, te pregunta si quieres aplicar la petición a ese proyecto o crear uno nuevo en otra carpeta (`<nombre>-2`). Nunca mezcla los archivos sin preguntar.
+- Las rutas de las tareas son relativas a la carpeta del proyecto. Si un agente intenta escribir `<carpeta>/index.html`, se le pide que escriba `index.html`, para que no se cree una subcarpeta con el mismo nombre.
 - Si hay espacios antes del primer `:`, es un **proyecto nuevo**. Así, `/project Una web de recetas: con logo y textos` sigue creando un proyecto nuevo.
 - `/project` sin nada más muestra cómo se usa y los proyectos que hay en `./workspace`.
 
@@ -776,6 +779,8 @@ Para un cambio pequeño en un solo archivo, también puedes usar directamente un
 ```
 /agent codigo En sazon-app/index.html cambia el color del botón por el color primario de css/styles.css
 ```
+
+Si el agente contesta describiendo lo que va a hacer ("Plan: 1. listar archivos…") sin usar ninguna herramienta, se le pide que actúe (hasta dos veces). Al terminar se listan los archivos que creó o modificó.
 
 Recomendaciones:
 

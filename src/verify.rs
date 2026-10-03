@@ -574,7 +574,7 @@ pub async fn verify_project(
             .with_command_guard(project_generator)
             .with_write_check(same_languages(languages.clone()));
         let mut fixed_files = Vec::new();
-        let result = fixer.run_tracked(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file, crate::agent::RunOptions { require_files: false, handoff_report: true }, &mut fixed_files).await;
+        let result = fixer.run_tracked(client, model, &fixer_workspace, &briefing, config.vision.as_ref(), approver, log_file, crate::agent::RunOptions { require_files: false, handoff_report: true, require_tool_use: false }, &mut fixed_files).await;
         match &result {
             Ok(summary) => println!("{}", summary.trim().bright_white()),
             Err(e) => println!("{}", format!("⚠️  El corrector no terminó: {:#}", e).bright_yellow()),
