@@ -538,13 +538,16 @@ pub(crate) fn parse_text_tool_calls(content: &str) -> Vec<ToolCall> {
     embedded_json_calls(content)
 }
 
-/// Llamadas en objetos JSON que empiezan en una línea propia dentro de un texto. Solo cuentan los
-/// que nombran una herramienta conocida (lo valida `tool_calls_from_json`).
+/// Llamadas en objetos JSON dentro de un texto: en una línea propia, pegados al final de una frase
+/// ("…leyendo script.js.{\"tool_calls\": …}") o tras un marcador del modelo ("<channel|>{…").
+/// Solo se miran los objetos que empiezan por una clave de llamada, y solo cuentan los que nombran
+/// una herramienta conocida (lo valida `tool_calls_from_json`).
 fn embedded_json_calls(content: &str) -> Vec<ToolCall> {
+    let start_of_call = regex::Regex::new(r#"\{\s*"(?:tool_calls|tool_call|name|function)"\s*:"#).unwrap();
     let mut calls = Vec::new();
     let mut offset = 0;
-    while let Some(found) = content[offset..].find("\n{") {
-        let start = offset + found + 1;
+    while let Some(found) = start_of_call.find(&content[offset..]) {
+        let start = offset + found.start();
         let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>();
         match values.next() {
             Some(Ok(value)) => {
@@ -798,8 +801,18 @@ mod tests {
         let calls = parse_text_tool_calls(text);
         assert_eq!(calls.len(), 1, "{:?}", calls);
         assert_eq!(calls[0].function.arguments["content"], "línea 1\nlínea 2");
+        // Pegado al final de la frase o tras un marcador del modelo (respuestas reales de gemma4)
+        for text in [
+            "Empezaré leyendo `frases-motivacionales/style.css`.{\n  \"tool_calls\": [\n    {\n      \"name\": \"read_file\",\n      \"arguments\": {\n        \"path\": \"style.css\"\n      }\n    }\n  ]\n}<turn|>",
+            "Primero, leyendo `script.js`.<channel|>{\n  \"tool_calls\": [{\"name\": \"read_file\", \"arguments\": {\"path\": \"style.css\"}}]\n}<turn|>",
+        ] {
+            let calls = parse_text_tool_calls(text);
+            assert_eq!(calls.len(), 1, "{}", text);
+            assert_eq!(calls[0].function.arguments["path"], "style.css");
+        }
         // Un JSON que no nombra una herramienta no es una llamada
         assert!(parse_text_tool_calls("La configuración queda así:\n{\"name\": \"Ana\", \"edad\": 3}").is_empty());
+        assert!(parse_text_tool_calls("El objeto {\"color\": \"rojo\"} no es una llamada").is_empty());
         assert!(parse_text_tool_calls("Texto normal sin llaves").is_empty());
     }
 
