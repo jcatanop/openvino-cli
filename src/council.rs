@@ -275,8 +275,15 @@ pub async fn speak_all(client: &OllamaClient, think: Option<bool>, turns: Vec<Tu
     }
     println!("{}", format!("⏳ {} intervenciones a la vez (hasta {} simultáneas); cada una se muestra al terminar...",
         turns.len(), parallel).bright_black());
+    // Con varios modelos, se envían agrupados y empezando por el cargado: el servidor tiene un solo
+    // modelo de chat en memoria, y así hay como mucho un cambio de modelo por fase
+    let models: Vec<String> = turns.iter().map(|t| t.model.clone()).collect();
+    let loaded = if models.iter().any(|m| *m != models[0]) { client.loaded_models().await } else { Vec::new() };
+    let order = submission_order(&models, &loaded);
+    let mut slots: Vec<Option<Turn>> = turns.into_iter().map(Some).collect();
+    let ordered: Vec<(usize, Turn)> = order.into_iter().filter_map(|i| slots[i].take().map(|t| (i, t))).collect();
     let started = Instant::now();
-    let mut results: Vec<(usize, String, Result<String>)> = futures_util::stream::iter(turns.into_iter().enumerate())
+    let mut results: Vec<(usize, String, Result<String>)> = futures_util::stream::iter(ordered)
         .map(|(i, turn)| async move {
             let options = temperature_options(turn.temperature);
             let reply = client.chat_stream(&turn.model, &turn.messages, &[], think, Some(&options), |_| {}).await;
@@ -294,6 +301,21 @@ pub async fn speak_all(client: &OllamaClient, think: Option<bool>, turns: Vec<Tu
         .await;
     results.sort_by_key(|(i, _, _)| *i);
     results.into_iter().map(|(_, member, result)| (member, result)).collect()
+}
+
+/// Orden de envío de las intervenciones de una fase: agrupadas por modelo, primero el que ya está
+/// cargado y después en el orden en que aparece cada modelo. Dentro de cada grupo, el orden original.
+fn submission_order(models: &[String], loaded: &[String]) -> Vec<usize> {
+    let mut groups: Vec<&String> = Vec::new();
+    for model in models {
+        if !groups.contains(&model) {
+            groups.push(model);
+        }
+    }
+    groups.sort_by_key(|m| !loaded.contains(m));
+    groups.iter()
+        .flat_map(|group| models.iter().enumerate().filter(move |(_, m)| m == group).map(|(i, _)| i))
+        .collect()
 }
 
 /// Extrae una sección "## <título>" del informe (hasta la siguiente sección de nivel 2).
@@ -338,6 +360,15 @@ mod tests {
         assert_eq!(ids, vec!["negocio", "producto"]);
         assert!(councils.iter().all(|c| c.members.iter().any(|m| m.id == "critico")), "todos tienen abogado del diablo");
         assert_eq!(councils[0].members.len(), 6);
+    }
+
+    #[test]
+    fn groups_interventions_by_model_starting_with_the_loaded_one() {
+        let models: Vec<String> = ["m1", "m2", "m1", "m2", "m3"].iter().map(|m| m.to_string()).collect();
+        assert_eq!(submission_order(&models, &[]), vec![0, 2, 1, 3, 4]);
+        assert_eq!(submission_order(&models, &["m2".to_string()]), vec![1, 3, 0, 2, 4]);
+        let same: Vec<String> = vec!["m".into(); 3];
+        assert_eq!(submission_order(&same, &[]), vec![0, 1, 2], "con un solo modelo no cambia nada");
     }
 
     #[test]

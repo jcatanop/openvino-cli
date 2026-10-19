@@ -368,6 +368,17 @@ impl OllamaClient {
         Ok(response.status().is_success())
     }
 
+    /// Modelos cargados en memoria ahora mismo (GET /api/ps, como `ollama ps`). Vacío si no responde.
+    pub async fn loaded_models(&self) -> Vec<String> {
+        let Ok(response) = self.client.get(format!("{}/api/ps", SERVER_URL)).send().await else { return Vec::new() };
+        let Ok(json) = response.json::<serde_json::Value>().await else { return Vec::new() };
+        json.get("models").and_then(|m| m.as_array())
+            .map(|models| models.iter()
+                .filter_map(|m| m.get("name").or_else(|| m.get("model")).and_then(|n| n.as_str()).map(String::from))
+                .collect())
+            .unwrap_or_default()
+    }
+
     /// Versión que informa el servidor en GET /api/version (Ollama y ov-serve la exponen).
     pub async fn server_version(&self) -> Option<String> {
         let response = self.client.get(format!("{}/api/version", SERVER_URL)).send().await.ok()?;
