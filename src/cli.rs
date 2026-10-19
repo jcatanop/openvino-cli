@@ -889,17 +889,22 @@ impl ModelCLI {
         // 1. Apertura: cada miembro analiza la idea sin ver a los demás
         println!("\n{}", "━━━ APERTURA ━━━".bright_yellow());
         let mut latest: Vec<council::Intervention> = Vec::new();
-        for (member, (_, model)) in council.members.iter().zip(&members_models) {
-            let header = format!("🗣️  {} · apertura ({})", member.name, model);
-            let messages = with_memory(council::opening_messages(council, member, idea));
-            match council::speak(&self.client, model, council.think, &messages, council::member_temperature(member), &header).await {
+        let turns = council.members.iter().zip(&members_models).map(|(member, (_, model))| council::Turn {
+            member: member.name.clone(),
+            model: model.clone(),
+            header: format!("🗣️  {} · apertura ({})", member.name, model),
+            messages: with_memory(council::opening_messages(council, member, idea)),
+            temperature: council::member_temperature(member),
+        }).collect();
+        for (member, result) in council::speak_all(&self.client, council.think, turns, council.parallel).await {
+            match result {
                 Ok(text) => {
-                    let intervention = council::Intervention { member: member.name.clone(), phase: "Apertura".into(), text };
-                    self.append_to_log(&format!("Consejo · {} · Apertura", member.name), &intervention.text)?;
+                    let intervention = council::Intervention { member: member.clone(), phase: "Apertura".into(), text };
+                    self.append_to_log(&format!("Consejo · {} · Apertura", member), &intervention.text)?;
                     latest.push(intervention.clone());
                     transcript.push(intervention);
                 }
-                Err(e) => println!("{}", format!("   ⚠️  {} no pudo intervenir: {:#}", member.name, e).bright_yellow()),
+                Err(e) => println!("{}", format!("   ⚠️  {} no pudo intervenir: {:#}", member, e).bright_yellow()),
             }
         }
         if latest.is_empty() {
@@ -924,17 +929,23 @@ impl ModelCLI {
             for round in 1..=council.debate_rounds {
                 println!("\n{}", format!("━━━ DEBATE · RONDA {} ━━━", round).bright_yellow());
                 let mut next: Vec<council::Intervention> = Vec::new();
-                for (member, (_, model)) in council.members.iter().zip(&members_models) {
-                    let header = format!("🗣️  {} · debate ({})", member.name, model);
-                    let messages = with_memory(council::debate_messages(council, member, idea, user_note.as_deref(), &latest, round));
-                    match council::speak(&self.client, model, council.think, &messages, council::member_temperature(member), &header).await {
+                // Cada miembro responde a la ronda anterior: las intervenciones de esta ronda son independientes
+                let turns = council.members.iter().zip(&members_models).map(|(member, (_, model))| council::Turn {
+                    member: member.name.clone(),
+                    model: model.clone(),
+                    header: format!("🗣️  {} · debate ({})", member.name, model),
+                    messages: with_memory(council::debate_messages(council, member, idea, user_note.as_deref(), &latest, round)),
+                    temperature: council::member_temperature(member),
+                }).collect();
+                for (member, result) in council::speak_all(&self.client, council.think, turns, council.parallel).await {
+                    match result {
                         Ok(text) => {
-                            let intervention = council::Intervention { member: member.name.clone(), phase: format!("Debate {}", round), text };
-                            self.append_to_log(&format!("Consejo · {} · Debate {}", member.name, round), &intervention.text)?;
+                            let intervention = council::Intervention { member: member.clone(), phase: format!("Debate {}", round), text };
+                            self.append_to_log(&format!("Consejo · {} · Debate {}", member, round), &intervention.text)?;
                             next.push(intervention.clone());
                             transcript.push(intervention);
                         }
-                        Err(e) => println!("{}", format!("   ⚠️  {} no pudo intervenir: {:#}", member.name, e).bright_yellow()),
+                        Err(e) => println!("{}", format!("   ⚠️  {} no pudo intervenir: {:#}", member, e).bright_yellow()),
                     }
                 }
                 if !next.is_empty() {

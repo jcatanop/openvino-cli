@@ -13,6 +13,8 @@
 #   model         - modelo por defecto de los miembros y del moderador
 #   think         - false desactiva el razonamiento previo (más rápido en CPU)
 #   debate_rounds - rondas de debate después de la apertura (1 o 2 recomendado)
+#   parallel      - intervenciones que se generan a la vez en la apertura y en cada ronda
+#                   (por defecto 4, lo que atiende ov-serve; 1 = una a una con el texto en directo)
 #   moderator_model - opcional: modelo del moderador (si se omite, usa model)
 #
 # Campos de cada [[council.member]]:

@@ -437,6 +437,7 @@ name = "Comité de inversión"
 model = "batiai/gemma4-e4b:q4"
 think = false
 debate_rounds = 1
+parallel = 4                       # intervenciones a la vez (1 = una a una, texto en directo)
 
 [[council.member]]
 id = "analista"
@@ -450,7 +451,8 @@ model = "llama3.1:8b"              # opcional: otro modelo para este miembro
 
 **Límites:**
 
-- **Tiempo:** en CPU, con el modelo ligero, el consejo `producto` (5 miembros, una ronda de debate) tardó unos 21 minutos: alrededor de 1 minuto por intervención de apertura, 2 por intervención de debate y 6 para la síntesis. Con `debate_rounds = 0` o respondiendo `fin` en tu turno se reduce a la mitad.
+- **Tiempo:** en CPU, con el modelo ligero, el consejo `producto` (5 miembros, una ronda de debate) tardaba unos 21 minutos de una intervención en una: alrededor de 1 minuto por intervención de apertura, 2 por intervención de debate y 6 para la síntesis. Con `debate_rounds = 0` o respondiendo `fin` en tu turno se reduce a la mitad.
+- **Intervenciones a la vez:** en la apertura y en cada ronda de debate los miembros no dependen unos de otros, así que se piden a la vez (`parallel`, 4 por defecto). Con un servidor que genera varias peticiones juntas (ov-serve 0.6 o Ollama con `OLLAMA_NUM_PARALLEL`) y el mismo modelo para todos, la apertura de `producto` con `batiai/gemma4-e4b:q4` pasó de 395 s a 187 s, y el consejo completo hasta la síntesis, de 679 s a 483 s. En paralelo, cada intervención se muestra entera al terminar, no a medida que se escribe; con `parallel = 1` vuelve a mostrarse en directo. Si los miembros usan modelos distintos, el servidor los atiende por turnos y la ganancia es menor.
 - **Cifras:** los modelos pueden inventar datos. Se les pide marcar como SUPUESTO cualquier cifra que no venga de ti, y el informe los reúne en "Supuestos a validar"; compruébalos antes de tomar decisiones.
 - **Legal y finanzas:** el consejo ayuda a detectar temas a revisar, pero no sustituye el asesoramiento de un profesional.
 

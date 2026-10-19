@@ -43,6 +43,10 @@ pub struct Council {
     #[serde(default = "default_rounds")]
     pub debate_rounds: usize,
     pub moderator_model: Option<String>,
+    /// Intervenciones que se generan a la vez en la apertura y en cada ronda de debate (son
+    /// independientes entre sí). 1 = una a una, mostrando el texto a medida que se genera.
+    #[serde(default = "default_parallel")]
+    pub parallel: usize,
     #[serde(rename = "member", default)]
     pub members: Vec<Member>,
 }
@@ -60,6 +64,14 @@ pub struct Member {
 fn default_rounds() -> usize {
     1
 }
+
+/// ov-serve genera hasta 4 peticiones a la vez por defecto (--parallel); Ollama también (OLLAMA_NUM_PARALLEL).
+/// Si el servidor atiende de una en una, las peticiones simplemente esperan su turno.
+fn default_parallel() -> usize {
+    4
+}
+
+const MAX_PARALLEL: usize = 16;
 
 impl Council {
     pub fn member_model<'a>(&'a self, member: &'a Member, chat_model: &'a str) -> &'a str {
@@ -95,6 +107,9 @@ fn parse_councils(content: &str) -> Result<Vec<Council>> {
         }
         if council.members.len() < 2 {
             bail!("el consejo '{}' necesita al menos 2 miembros", council.id);
+        }
+        if council.parallel == 0 || council.parallel > MAX_PARALLEL {
+            bail!("'parallel' del consejo '{}' debe estar entre 1 y {}", council.id, MAX_PARALLEL);
         }
         if council.debate_rounds > MAX_DEBATE_ROUNDS {
             bail!("el consejo '{}' tiene {} rondas de debate; el máximo es {}", council.id, council.debate_rounds, MAX_DEBATE_ROUNDS);
@@ -235,6 +250,52 @@ pub async fn speak(client: &OllamaClient, model: &str, think: Option<bool>, mess
     Ok(reply.content.trim().to_string())
 }
 
+/// Una intervención pendiente de una fase del consejo.
+pub struct Turn {
+    pub member: String,
+    pub model: String,
+    pub header: String,
+    pub messages: Vec<AgentMessage>,
+    pub temperature: f64,
+}
+
+/// Ejecuta las intervenciones de una fase. Son independientes entre sí, así que con `parallel` > 1
+/// se piden a la vez: el servidor las genera juntas si son del mismo modelo (ov-serve, Ollama con
+/// OLLAMA_NUM_PARALLEL) y si no, las encola. Cada una se muestra entera al terminar. Con `parallel`
+/// = 1 van de una en una, con el texto en directo. Devuelve los resultados en el orden de `turns`.
+pub async fn speak_all(client: &OllamaClient, think: Option<bool>, turns: Vec<Turn>, parallel: usize) -> Vec<(String, Result<String>)> {
+    use futures_util::StreamExt;
+    if parallel <= 1 || turns.len() <= 1 {
+        let mut results = Vec::new();
+        for turn in turns {
+            let result = speak(client, &turn.model, think, &turn.messages, turn.temperature, &turn.header).await;
+            results.push((turn.member, result));
+        }
+        return results;
+    }
+    println!("{}", format!("⏳ {} intervenciones a la vez (hasta {} simultáneas); cada una se muestra al terminar...",
+        turns.len(), parallel).bright_black());
+    let started = Instant::now();
+    let mut results: Vec<(usize, String, Result<String>)> = futures_util::stream::iter(turns.into_iter().enumerate())
+        .map(|(i, turn)| async move {
+            let options = temperature_options(turn.temperature);
+            let reply = client.chat_stream(&turn.model, &turn.messages, &[], think, Some(&options), |_| {}).await;
+            let result = reply.map(|r| r.content.trim().to_string());
+            println!("\n{}", turn.header.bright_cyan().bold());
+            match &result {
+                Ok(text) => println!("{}", text),
+                Err(e) => println!("{}", format!("   ⚠️  {:#}", e).bright_yellow()),
+            }
+            println!("{}", format!("({} s desde el inicio de la fase)", started.elapsed().as_secs()).bright_black());
+            (i, turn.member, result)
+        })
+        .buffer_unordered(parallel)
+        .collect()
+        .await;
+    results.sort_by_key(|(i, _, _)| *i);
+    results.into_iter().map(|(_, member, result)| (member, result)).collect()
+}
+
 /// Extrae una sección "## <título>" del informe (hasta la siguiente sección de nivel 2).
 pub fn extract_section(report: &str, title: &str) -> Option<String> {
     let lines: Vec<&str> = report.lines().collect();
@@ -288,8 +349,15 @@ mod tests {
         let ok = format!("{}[[council.member]]\nid = \"b\"\nname = \"B\"\nfocus = \"f\"\n", one_member);
         let councils = parse_councils(&ok).unwrap();
         assert_eq!(councils[0].debate_rounds, 1);
+        assert_eq!(councils[0].parallel, 4, "por defecto, las peticiones simultáneas de ov-serve");
         assert_eq!(councils[0].member_model(&councils[0].members[0], "chat"), "chat");
         assert!(parse_councils("").is_err());
+        for parallel in ["0", "17"] {
+            let invalid = ok.replacen("name = \"X\"\n", &format!("name = \"X\"\nparallel = {}\n", parallel), 1);
+            assert!(parse_councils(&invalid).is_err(), "parallel = {}", parallel);
+        }
+        let one = ok.replacen("name = \"X\"\n", "name = \"X\"\nparallel = 1\n", 1);
+        assert_eq!(parse_councils(&one).unwrap()[0].parallel, 1);
     }
 
     #[test]
