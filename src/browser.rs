@@ -319,10 +319,15 @@ mod tests {
             eprintln!("firefox no está instalado; se omite la prueba");
             return;
         }
-        // Página local generada por JavaScript: no necesita conexión a internet
-        let page = "data:text/html;charset=utf-8,<div id=a></div><script>document.getElementById('a').textContent='Contenido generado por JavaScript'</script>";
-        let text = render_page_text(page).await;
+        // Página local generada por JavaScript: no necesita conexión a internet. Va en un archivo y no en
+        // una URL data:, porque Firefox 153 ya no carga las data: como página principal
+        let dir = std::env::temp_dir().join(format!("browser_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pagina.html");
+        std::fs::write(&file, "<div id=a></div><script>document.getElementById('a').textContent='Contenido generado por JavaScript'</script>").unwrap();
+        let text = render_page_text(&format!("file://{}", file.display())).await;
         shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(text.unwrap().contains("Contenido generado por JavaScript"));
     }
 }
