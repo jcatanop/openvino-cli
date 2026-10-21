@@ -533,9 +533,43 @@ pub(crate) fn parse_text_tool_calls(content: &str) -> Vec<ToolCall> {
     if !calls.is_empty() {
         return calls;
     }
-    // 3. Un objeto JSON suelto después de un párrafo, sin bloque de código (gemma4 lo hace):
+    // 3. Formato XML de Qwen3-Coder: <function=nombre><parameter=clave>valor</parameter></function>
+    let calls = xml_tool_calls(content);
+    if !calls.is_empty() {
+        return calls;
+    }
+    // 4. Un objeto JSON suelto después de un párrafo, sin bloque de código (gemma4 lo hace):
     //    "Revisaré el archivo.\n\n{\"tool_call\": {\"name\": \"read_file\", ...}}"
     embedded_json_calls(content)
+}
+
+/// Llamadas en el formato XML de Qwen3-Coder (normalmente dentro de <tool_call>…</tool_call>).
+/// Los valores van en texto plano, con varias líneas si hace falta. Solo se convierten a JSON los
+/// argumentos que el esquema de la herramienta no declara como texto.
+fn xml_tool_calls(content: &str) -> Vec<ToolCall> {
+    let function = regex::Regex::new(r"(?s)<function=([A-Za-z0-9_.-]+)>(.*?)</function>").unwrap();
+    let parameter = regex::Regex::new(r"(?s)<parameter=([A-Za-z0-9_.-]+)>(.*?)</parameter>").unwrap();
+    function.captures_iter(content)
+        .filter(|c| tools::is_known_tool(&c[1]))
+        .map(|c| {
+            let name = c[1].to_string();
+            let schema = tools::definitions_for(std::slice::from_ref(&name));
+            let mut arguments = serde_json::Map::new();
+            for p in parameter.captures_iter(&c[2]) {
+                let raw = p[2].strip_prefix('\n').unwrap_or(&p[2]);
+                let raw = raw.strip_suffix('\n').unwrap_or(raw);
+                let kind = schema.first()
+                    .and_then(|d| d.pointer(&format!("/function/parameters/properties/{}/type", &p[1])))
+                    .and_then(Value::as_str);
+                let value = match kind {
+                    Some("string") | None => Value::String(raw.to_string()),
+                    Some(_) => serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string())),
+                };
+                arguments.insert(p[1].to_string(), value);
+            }
+            ToolCall { function: FunctionCall { name, arguments: Value::Object(arguments) } }
+        })
+        .collect()
 }
 
 /// Llamadas en objetos JSON dentro de un texto: en una línea propia, pegados al final de una frase
@@ -743,6 +777,22 @@ mod tests {
         assert!(parse_config(&format!("[verification]\nmax_cycles = 9\n{}", base)).is_err());
         let off = parse_config(&format!("[verification]\nenabled = false\n{}", base)).unwrap();
         assert!(!off.verification.is_verification_agent("tests"), "desactivada, tests puede recibir tareas");
+    }
+
+    #[test]
+    fn parses_qwen3_coder_xml_tool_calls() {
+        // Salida real de Qwen3-Coder-30B-A3B: los valores van sin comillas y pueden tener varias líneas
+        let reply = "Voy a guardarlo.\n<tool_call>\n<function=write_file>\n<parameter=content>\nhola mundo\n{\"a\": 1}\n</parameter>\n\
+            <parameter=path>\nprueba/saludo.txt\n</parameter>\n</function>\n</tool_call>\n\
+            <tool_call>\n<function=edit_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=old_string>\n1\n</parameter>\n\
+            <parameter=new_string>\n2\n</parameter>\n<parameter=replace_all>\ntrue\n</parameter>\n</function>\n</tool_call>";
+        let calls = parse_text_tool_calls(reply);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "write_file");
+        assert_eq!(calls[0].function.arguments, json!({ "path": "prueba/saludo.txt", "content": "hola mundo\n{\"a\": 1}" }));
+        // Los textos que parecen números siguen siendo texto; los booleanos del esquema se convierten
+        assert_eq!(calls[1].function.arguments, json!({ "path": "a.txt", "old_string": "1", "new_string": "2", "replace_all": true }));
+        assert!(parse_text_tool_calls("<function=borrar_todo>\n<parameter=x>\n1\n</parameter>\n</function>").is_empty());
     }
 
     #[test]
