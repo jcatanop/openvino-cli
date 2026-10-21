@@ -111,7 +111,7 @@ Instalaciones opcionales, desde el propio programa (cada una pide confirmación 
 | `/help` | Muestra la lista de comandos |
 | `/exit`, `/quit` | Sale del programa (también Ctrl+D) |
 | **Chat** | |
-| `/switch` | Cambia de modelo con el menú de selección |
+| `/switch` | Cambia de modelo con el menú de selección. El modelo nuevo empieza a cargarse en segundo plano (también al arrancar), así que puedes escribir mientras tanto |
 | `/switch <modelo>` | Cambia directamente al modelo indicado |
 | `/clear` | Borra la conversación actual |
 | `/show` | Muestra los mensajes de la conversación actual |
@@ -861,7 +861,7 @@ Eres un redactor profesional...
    | Planificación | Devuelve un plan de proyecto válido en JSON |
    | Visión | Lee un número y un color de una imagen (solo modelos con visión) |
 
-   También mide la velocidad (tokens por segundo) y el tiempo de carga. Cada modelo se descarga de la memoria al terminar sus pruebas.
+   También mide la velocidad (tokens por segundo) y el tiempo de carga, con una petición corta que se envía sola al cargar el modelo. Después las 6 pruebas se piden **a la vez** (hasta 4 simultáneas): un servidor que atiende varias peticiones (ov-serve con `--parallel`, u Ollama con `OLLAMA_NUM_PARALLEL`) las genera juntas, y si no puede las pone en cola. Con `batiai/gemma4-e4b:q4` en ov-serve, las pruebas bajaron de 147 s a ~100 s. Los modelos se evalúan uno detrás de otro, y cada uno se descarga de la memoria al terminar sus pruebas.
 3. Para cada rol muestra los modelos ordenados (primero los que superan las pruebas del rol y, entre ellos, los más rápidos) y recomienda uno. Pulsa Enter para aceptar, un número para elegir otro o `k` para mantener el actual.
 4. Muestra los cambios y, si confirmas, actualiza solo `model` y `think` en `agents.toml`, conservando comentarios e instrucciones. La versión anterior queda en `agents.toml.bak`.
 

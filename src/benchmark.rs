@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
 use colored::*;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -12,6 +13,13 @@ use crate::tools;
 use crate::vision;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// Pruebas de un mismo modelo que se piden a la vez. Son independientes, y el servidor (ov-serve con
+/// --parallel, u Ollama con OLLAMA_NUM_PARALLEL) las genera juntas; si no puede, las pone en cola.
+const PARALLEL_TESTS: usize = 4;
+/// Con varias pruebas a la vez cada una puede esperar a las demás: se le da más margen
+const PARALLEL_TEST_TIMEOUT: Duration = Duration::from_secs(TEST_TIMEOUT.as_secs() * 2);
+/// Pide unos 80 tokens: basta para medir la velocidad de generación sin alargar la carga
+const SPEED_PROMPT: &str = "Escribe los números del 1 al 40 en cifras, separados por comas. No escribas nada más.";
 /// Un modelo que ocupa más de esta fracción de la RAM total no se evalúa
 const MAX_RAM_FRACTION: f64 = 0.85;
 
@@ -88,65 +96,58 @@ pub fn total_ram_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// Acumula tokens y tiempo de generación para calcular la velocidad del modelo.
-#[derive(Default)]
-struct Speed {
-    tokens: u64,
-    nanos: u64,
-}
-
-impl Speed {
-    fn add(&mut self, stats: &ChatStats) {
-        self.tokens += stats.eval_count;
-        self.nanos += stats.eval_duration;
-    }
-
-    fn tokens_per_second(&self) -> Option<f64> {
-        (self.nanos > 0).then(|| self.tokens as f64 / (self.nanos as f64 / 1e9))
-    }
-}
-
 /// Ejecuta todas las pruebas sobre un modelo y lo descarga de memoria al terminar.
+/// La primera petición carga el modelo y mide su velocidad, sola, para que los modelos se comparen
+/// en igualdad. Después las pruebas se piden a la vez y cada una se muestra al terminar.
 pub async fn evaluate_model(client: &OllamaClient, model: &ModelInfo, config: &AgentsConfig) -> ModelReport {
     // Sin razonamiento previo los modelos "thinking" son mucho más rápidos en CPU
     let think = model.has("thinking").then_some(false);
     let name = model.name.as_str();
-    let mut speed = Speed::default();
 
     println!("{}", format!("   Cargando {} en memoria...", name).bright_black());
     let started = Instant::now();
-    let load_seconds = match chat(client, name, "Responde solo con la palabra: listo", &[], think).await {
-        Ok((_, stats)) => stats.load_duration as f64 / 1e9,
-        Err(_) => started.elapsed().as_secs_f64(),
+    let (load_seconds, tokens_per_second) = match chat(client, name, SPEED_PROMPT, &[], think).await {
+        Ok((_, stats)) => (stats.load_duration as f64 / 1e9, tokens_per_second(&stats)),
+        Err(_) => (started.elapsed().as_secs_f64(), None),
     };
 
-    let mut results = Vec::new();
-    for skill in Skill::ALL {
-        let started = Instant::now();
-        let outcome = match skill {
-            Skill::Tools => timed(test_tools(client, name, think, &mut speed)).await
-                .map(|grade| explain_tools_failure(grade, model)),
-            Skill::Code => timed(test_code(client, name, think, &mut speed)).await,
-            Skill::Text => timed(test_text(client, name, think, &mut speed)).await,
-            Skill::Design => timed(test_design(client, name, think, &mut speed)).await,
-            Skill::Planning => timed(test_planning(client, name, think, config)).await,
-            Skill::Vision => {
-                // Sin la lista de capacidades (Ollama antiguo) se intenta igualmente
-                if !model.capabilities.is_empty() && !model.has("vision") {
-                    Ok((None, "el modelo no admite imágenes".to_string()))
-                } else {
-                    timed(test_vision(client, name, think, &mut speed)).await
-                }
-            }
-        };
-        let (passed, detail) = outcome.unwrap_or_else(|e| (Some(false), format!("{:#}", e)));
-        let result = TestResult { skill, passed, seconds: started.elapsed().as_secs_f64(), detail };
-        print_result(&result);
-        results.push(result);
-    }
+    let mut results: Vec<TestResult> = futures_util::stream::iter(Skill::ALL)
+        .map(|skill| run_test(client, model, think, config, skill))
+        .buffer_unordered(PARALLEL_TESTS)
+        .inspect(print_result)
+        .collect()
+        .await;
+    results.sort_by_key(|r| Skill::ALL.iter().position(|s| *s == r.skill));
 
     client.unload_model(name).await;
-    ModelReport { model: model.clone(), think, load_seconds, tokens_per_second: speed.tokens_per_second(), results }
+    ModelReport { model: model.clone(), think, load_seconds, tokens_per_second, results }
+}
+
+fn tokens_per_second(stats: &ChatStats) -> Option<f64> {
+    (stats.eval_duration > 0 && stats.eval_count > 0).then(|| stats.eval_count as f64 / (stats.eval_duration as f64 / 1e9))
+}
+
+async fn run_test(client: &OllamaClient, model: &ModelInfo, think: Option<bool>, config: &AgentsConfig, skill: Skill) -> TestResult {
+    let name = model.name.as_str();
+    let started = Instant::now();
+    let outcome = match skill {
+        Skill::Tools => timed(test_tools(client, name, think)).await
+            .map(|grade| explain_tools_failure(grade, model)),
+        Skill::Code => timed(test_code(client, name, think)).await,
+        Skill::Text => timed(test_text(client, name, think)).await,
+        Skill::Design => timed(test_design(client, name, think)).await,
+        Skill::Planning => timed(test_planning(client, name, think, config)).await,
+        Skill::Vision => {
+            // Sin la lista de capacidades (Ollama antiguo) se intenta igualmente
+            if !model.capabilities.is_empty() && !model.has("vision") {
+                Ok((None, "el modelo no admite imágenes".to_string()))
+            } else {
+                timed(test_vision(client, name, think)).await
+            }
+        }
+    };
+    let (passed, detail) = outcome.unwrap_or_else(|e| (Some(false), format!("{:#}", e)));
+    TestResult { skill, passed, seconds: started.elapsed().as_secs_f64(), detail }
 }
 
 fn print_result(result: &TestResult) {
@@ -164,9 +165,9 @@ fn print_result(result: &TestResult) {
 }
 
 async fn timed<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::time::timeout(TEST_TIMEOUT, future)
+    tokio::time::timeout(PARALLEL_TEST_TIMEOUT, future)
         .await
-        .map_err(|_| anyhow::anyhow!("tiempo agotado ({} s)", TEST_TIMEOUT.as_secs()))?
+        .map_err(|_| anyhow::anyhow!("tiempo agotado ({} s)", PARALLEL_TEST_TIMEOUT.as_secs()))?
 }
 
 async fn chat(client: &OllamaClient, model: &str, prompt: &str, tools: &[Value], think: Option<bool>) -> Result<(AgentMessage, ChatStats)> {
@@ -176,12 +177,11 @@ async fn chat(client: &OllamaClient, model: &str, prompt: &str, tools: &[Value],
 
 type Grade = (Option<bool>, String);
 
-async fn test_tools(client: &OllamaClient, model: &str, think: Option<bool>, speed: &mut Speed) -> Result<Grade> {
+async fn test_tools(client: &OllamaClient, model: &str, think: Option<bool>) -> Result<Grade> {
     let tools = tools::definitions_for(&["write_file".to_string()]);
-    let (reply, stats) = chat(client, model,
+    let (reply, _) = chat(client, model,
         "Guarda el texto 'hola mundo' en el archivo prueba/saludo.txt usando la herramienta write_file.",
         &tools, think).await?;
-    speed.add(&stats);
     Ok(grade_tool_call(&reply))
 }
 
@@ -222,15 +222,14 @@ assert es_palindromo("Somos o no somos")
 print("OK")
 "#;
 
-async fn test_code(client: &OllamaClient, model: &str, think: Option<bool>, speed: &mut Speed) -> Result<Grade> {
+async fn test_code(client: &OllamaClient, model: &str, think: Option<bool>) -> Result<Grade> {
     if tokio::process::Command::new("python3").arg("--version").output().await.is_err() {
         return Ok((None, "python3 no está instalado".to_string()));
     }
-    let (reply, stats) = chat(client, model,
+    let (reply, _) = chat(client, model,
         "Escribe una función de Python llamada es_palindromo(texto) que devuelva True si el texto es un palíndromo \
          ignorando mayúsculas y espacios, y False si no lo es. Responde SOLO con el código, sin explicaciones.",
         &[], think).await?;
-    speed.add(&stats);
 
     let file = std::env::temp_dir().join(format!("ollama-cli-bench-{}.py", std::process::id()));
     std::fs::write(&file, format!("{}\n{}", extract_code(&reply.content), CODE_TESTS))?;
@@ -261,12 +260,11 @@ fn extract_code(text: &str) -> String {
     text.to_string()
 }
 
-async fn test_text(client: &OllamaClient, model: &str, think: Option<bool>, speed: &mut Speed) -> Result<Grade> {
-    let (reply, stats) = chat(client, model,
+async fn test_text(client: &OllamaClient, model: &str, think: Option<bool>) -> Result<Grade> {
+    let (reply, _) = chat(client, model,
         "Escribe exactamente 3 viñetas, cada una en una línea que empiece por '- ', con beneficios de cocinar en casa. \
          Cada viñeta debe tener como máximo 15 palabras. No escribas nada más.",
         &[], think).await?;
-    speed.add(&stats);
     Ok(grade_text(&reply.content))
 }
 
@@ -309,12 +307,11 @@ fn looks_spanish(text: &str) -> bool {
     spanish > english
 }
 
-async fn test_design(client: &OllamaClient, model: &str, think: Option<bool>, speed: &mut Speed) -> Result<Grade> {
-    let (reply, stats) = chat(client, model,
+async fn test_design(client: &OllamaClient, model: &str, think: Option<bool>) -> Result<Grade> {
+    let (reply, _) = chat(client, model,
         "Crea un logotipo SVG de 200x200 con un círculo de color #E67E22 y el texto 'Sazón' centrado. \
          Responde SOLO con el código SVG.",
         &[], think).await?;
-    speed.add(&stats);
     Ok(grade_svg(&reply.content))
 }
 
@@ -363,7 +360,7 @@ async fn test_planning(client: &OllamaClient, model: &str, think: Option<bool>, 
 
 const VISION_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><rect x="20" y="20" width="160" height="160" fill="#E00000"/><text x="100" y="128" font-size="80" text-anchor="middle" fill="#FFFFFF" font-family="sans-serif">42</text></svg>"##;
 
-async fn test_vision(client: &OllamaClient, model: &str, think: Option<bool>, speed: &mut Speed) -> Result<Grade> {
+async fn test_vision(client: &OllamaClient, model: &str, think: Option<bool>) -> Result<Grade> {
     use base64::Engine;
     let svg = std::env::temp_dir().join(format!("ollama-cli-bench-{}.svg", std::process::id()));
     std::fs::write(&svg, VISION_SVG)?;
@@ -378,8 +375,7 @@ async fn test_vision(client: &OllamaClient, model: &str, think: Option<bool>, sp
         images: vec![image],
         ..AgentMessage::new("user", "¿Qué número aparece en la imagen y de qué color es el cuadrado? Responde en pocas palabras, en español.")
     }];
-    let (reply, stats) = client.chat_with_stats(model, &messages, &[], think, None).await?;
-    speed.add(&stats);
+    let (reply, _) = client.chat_with_stats(model, &messages, &[], think, None).await?;
     Ok(grade_vision(&reply.content))
 }
 
