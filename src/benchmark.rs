@@ -309,7 +309,10 @@ fn looks_spanish(text: &str) -> bool {
 
 async fn test_design(client: &OllamaClient, model: &str, think: Option<bool>) -> Result<Grade> {
     let (reply, _) = chat(client, model,
+        // Los mismos requisitos que las instrucciones del agente de diseño (viewBox y colores en hexadecimal):
+        // la prueba califica lo que se pide, no requisitos que el modelo no conoce
         "Crea un logotipo SVG de 200x200 con un círculo de color #E67E22 y el texto 'Sazón' centrado. \
+         El SVG debe tener viewBox y escribir los colores en hexadecimal, sin variables CSS. \
          Responde SOLO con el código SVG.",
         &[], think).await?;
     Ok(grade_svg(&reply.content))
