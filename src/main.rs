@@ -56,12 +56,15 @@ async fn main() -> Result<()> {
 
     let selected_model = select_model(&client).await?;
     let mut cli = ModelCLI::new(selected_model.clone());
+    // La primera carga del modelo tarda: empieza ya, mientras el usuario escribe su primera pregunta
+    cli.client.preload_in_background(&selected_model);
     // Bibliotecas creadas antes de la búsqueda por significado: calcular los vectores que falten
     if !library::global().is_empty() {
         library::ensure_embeddings(&client, true).await;
     }
     
     println!("\n{}", format!("🚀 {} v{} con el modelo {}", cli::APP_NAME, cli::version_string(), selected_model).bright_cyan());
+    println!("{}", "   ⏳ El modelo se está cargando en segundo plano; ya puedes escribir.".bright_black());
     println!("{}", "   ¡Bienvenido! Escribe tu pregunta, o /help para ver todos los comandos.".bright_cyan());
     println!();
     println!("{}", "   Para empezar:".bright_white());

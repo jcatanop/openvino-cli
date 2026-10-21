@@ -1939,7 +1939,8 @@ impl ModelCLI {
                     println!("{}", "🧹 Historial limpiado.".bright_yellow());
                 }
                 self.model = new_model.clone();
-                println!("{}", format!("✅ Modelo cambiado a: {}", self.model).bright_green());
+                self.client.preload_in_background(&self.model);
+                println!("{}", format!("✅ Modelo cambiado a: {} (cargándose en segundo plano)", self.model).bright_green());
                 self.append_to_log("Sistema", &format!("Modelo cambiado a: {}", new_model))?;
                 Ok(())
             }

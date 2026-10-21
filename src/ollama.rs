@@ -336,6 +336,17 @@ impl OllamaClient {
     }
 
     /// Descarga el modelo de la memoria para liberar RAM antes de cargar otro.
+    /// Empieza a cargar el modelo en memoria sin esperar a que termine (petición vacía: el servidor
+    /// solo lo carga, como en Ollama). Así la carga avanza mientras el usuario escribe. Si llega una
+    /// pregunta antes de que acabe, el servidor la atiende al terminar esa misma carga, sin repetirla.
+    pub fn preload_in_background(&self, model: &str) {
+        let client = self.client.clone();
+        let body = serde_json::json!({ "model": model });
+        tokio::spawn(async move {
+            let _ = client.post(format!("{}/api/generate", SERVER_URL)).json(&body).send().await;
+        });
+    }
+
     pub async fn unload_model(&self, model: &str) {
         let _ = self.client
             .post("http://localhost:11434/api/generate")
