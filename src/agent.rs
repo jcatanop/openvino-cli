@@ -319,6 +319,11 @@ impl Agent {
 
             if reply.tool_calls.is_empty() {
                 reply.tool_calls = parse_text_tool_calls(&reply.content);
+            } else {
+                // Con llamadas nativas, el texto que las acompaña no se muestra ni se guarda: Mistral 7B
+                // escribe tras sus llamadas un resultado inventado ("Madrid está a 25 °C") que, en el
+                // historial, el modelo tomaría por cierto. Lo que hace el agente ya lo dicen las llamadas.
+                reply.content.clear();
             }
             if reply.tool_calls.is_empty() {
                 // Una llamada escrita como texto pero mal formada no es la respuesta final: se le

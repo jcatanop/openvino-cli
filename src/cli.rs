@@ -445,7 +445,10 @@ impl ModelCLI {
             }
 
             rounds += 1;
-            request.push(AgentMessage { tool_calls: calls.clone(), ..reply });
+            // Con llamadas nativas no se guarda el texto que las acompaña: puede ser un resultado
+            // inventado antes de usar la herramienta (Mistral 7B lo hace)
+            let content = if reply.tool_calls.is_empty() { reply.content.clone() } else { String::new() };
+            request.push(AgentMessage { tool_calls: calls.clone(), content, ..reply });
             for call in calls {
                 let name = call.function.name;
                 let args = call.function.arguments;
