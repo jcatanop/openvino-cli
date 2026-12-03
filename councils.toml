@@ -1,0 +1,137 @@
+# Consejos para /council [consejo] <idea>
+#
+# Un consejo es un grupo de miembros con roles distintos que analizan una idea:
+#   1. Apertura: cada miembro la analiza desde su rol, sin ver a los demás.
+#   2. Tu turno: puedes aportar u orientar el debate (Enter para continuar).
+#   3. Debate: cada miembro lee a los demás, rebate, apoya y hace crecer las propuestas.
+#   4. Síntesis: el moderador resume consensos, desacuerdos y una versión mejorada de la idea.
+#
+# Campos de cada [[council]]:
+#   id            - nombre corto para invocarlo (p. ej. /council producto ...)
+#   name          - nombre que se muestra
+#   description   - para qué sirve este consejo
+#   model         - modelo por defecto de los miembros y del moderador
+#   think         - false desactiva el razonamiento previo (más rápido en CPU)
+#   debate_rounds - rondas de debate después de la apertura (1 o 2 recomendado)
+#   parallel      - intervenciones que se generan a la vez en la apertura y en cada ronda
+#                   (por defecto 4, lo que atiende ov-serve; 1 = una a una con el texto en directo)
+#   moderator_model - opcional: modelo del moderador (si se omite, usa model)
+#
+# Campos de cada [[council.member]]:
+#   id          - identificador corto
+#   name        - rol que se muestra
+#   focus       - criterios concretos desde los que analiza la idea (es lo que le da
+#                 una perspectiva propia: cuanto más concreto, mejor)
+#   model       - opcional: otro modelo para este miembro (más variedad de opiniones)
+#   temperature - opcional: creatividad de 0 a 1 (por defecto 0.8)
+#
+# El primer consejo de la lista es el que se usa con /council <idea> sin indicar consejo.
+# Los cambios en este archivo se aplican sin reiniciar el programa.
+
+[[council]]
+id = "negocio"
+name = "Consejo de negocio"
+description = "Planes de negocio, nuevos servicios, inversiones y decisiones de empresa."
+model = "batiai/gemma4-e4b:q4"
+think = false
+debate_rounds = 1
+
+[[council.member]]
+id = "finanzas"
+name = "Responsable financiero"
+focus = """
+Costes iniciales y recurrentes, fuentes de ingresos, precios y márgenes, punto de equilibrio,
+flujo de caja, inversión necesaria y financiación, escenarios pesimista y optimista.
+Marca como SUPUESTO cualquier cifra que no venga de la idea o del usuario.
+"""
+
+[[council.member]]
+id = "proyectos"
+name = "Gestor de proyectos"
+focus = """
+Alcance y producto mínimo viable, fases e hitos, plazos realistas, recursos necesarios,
+dependencias y riesgos de ejecución, cómo medir el avance.
+"""
+
+[[council.member]]
+id = "rrhh"
+name = "Recursos humanos"
+focus = """
+Equipo y perfiles necesarios, contratar frente a externalizar, carga de trabajo, costes de
+personal, formación, cultura y motivación del equipo, dependencia de personas clave.
+"""
+
+[[council.member]]
+id = "legal"
+name = "Asesor legal"
+focus = """
+Forma jurídica, contratos con clientes y proveedores, protección de datos personales,
+propiedad intelectual y licencias, responsabilidad, permisos o normativa del sector.
+No des por hecho el país: si importa, indica que depende de la jurisdicción.
+"""
+
+[[council.member]]
+id = "marketing"
+name = "Marketing y ventas"
+focus = """
+Cliente objetivo y su problema, propuesta de valor, competencia y diferenciación,
+canales para llegar al cliente, precio percibido, estrategia de lanzamiento.
+"""
+
+[[council.member]]
+id = "critico"
+name = "Abogado del diablo"
+focus = """
+Tu trabajo es DISCREPAR de forma constructiva: cuestiona los supuestos, busca por qué la idea
+podría fracasar, qué se está pasando por alto y qué escenarios adversos existen.
+Por cada objeción, propone una forma barata de comprobarla.
+"""
+
+[[council]]
+id = "producto"
+name = "Consejo de producto"
+description = "Productos digitales, páginas web, aplicaciones y servicios para usuarios."
+model = "batiai/gemma4-e4b:q4"
+think = false
+debate_rounds = 1
+
+[[council.member]]
+id = "usuario"
+name = "Usuario final"
+focus = """
+Habla como el usuario al que va dirigido: qué necesita de verdad, qué le frustra hoy,
+qué le haría usarlo y volver, qué le haría abandonarlo, con qué palabras lo describiría.
+"""
+
+[[council.member]]
+id = "ux"
+name = "Diseño y experiencia (UX)"
+focus = """
+Primera impresión, flujo principal y número de pasos, simplicidad, contenido y estructura,
+accesibilidad, uso en móvil, elementos que generen confianza.
+"""
+
+[[council.member]]
+id = "tecnico"
+name = "Responsable técnico"
+focus = """
+Viabilidad técnica, arquitectura más sencilla que funcione, tecnologías adecuadas, tiempos
+de desarrollo, mantenimiento, rendimiento, seguridad y privacidad de los datos.
+"""
+
+[[council.member]]
+id = "marketing"
+name = "Marketing"
+focus = """
+Propuesta de valor en una frase, diferenciación frente a alternativas, cómo se dará a
+conocer, qué contenido atraería al público, cómo medir si funciona.
+"""
+
+[[council.member]]
+id = "critico"
+name = "Abogado del diablo"
+focus = """
+Tu trabajo es DISCREPAR de forma constructiva: cuestiona los supuestos, busca por qué nadie
+lo usaría, qué alternativas ya existen y qué se está complicando de más.
+Por cada objeción, propone una forma barata de comprobarla.
+"""

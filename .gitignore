@@ -5,3 +5,10 @@
 /chat_logs
 /doc_input
 /conversaciones
+/workspace
+/agents.toml.bak
+/library
+/skills
+/memory.json
+/.venv-data
+/.whisper

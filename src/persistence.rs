@@ -13,6 +13,13 @@ pub struct SavedConversation {
     pub last_updated: String,
     pub messages: Vec<Message>,
     pub message_count: usize,
+    /// Resumen de los mensajes antiguos (/compact): así /load no tiene que volver a calcularlo.
+    /// Las conversaciones guardadas antes no lo tienen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Cuántos de los primeros mensajes cubre el resumen
+    #[serde(default)]
+    pub summarized: usize,
 }
 
 pub struct ConversationManager {
@@ -20,19 +27,21 @@ pub struct ConversationManager {
 }
 
 impl ConversationManager {
+    /// La carpeta no se crea aquí, sino la primera vez que se guarda una conversación.
     pub fn new() -> Self {
-        let save_dir = PathBuf::from("./conversaciones");
-        if !save_dir.exists() {
-            fs::create_dir_all(&save_dir).expect("No se pudo crear el directorio de conversaciones");
-        }
-        
-        Self { save_dir }
+        Self::with_dir("./conversaciones")
+    }
+
+    pub fn with_dir(save_dir: impl Into<PathBuf>) -> Self {
+        Self { save_dir: save_dir.into() }
     }
 
     pub fn save_conversation(
         &self,
         model: &str,
         messages: &[Message],
+        summary: Option<&str>,
+        summarized: usize,
         name: Option<&str>,
     ) -> Result<PathBuf> {
         let filename = if let Some(custom_name) = name {
@@ -50,9 +59,12 @@ impl ConversationManager {
             last_updated: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             messages: messages.to_vec(),
             message_count: messages.len(),
+            summary: summary.map(String::from),
+            summarized: if summary.is_some() { summarized.min(messages.len()) } else { 0 },
         };
 
         let json = serde_json::to_string_pretty(&saved)?;
+        fs::create_dir_all(&self.save_dir)?;
         fs::write(&save_path, json)?;
         
         println!("{} {}", "💾 Conversación guardada en:".bright_green(), save_path.display().to_string().bright_cyan());
@@ -109,5 +121,43 @@ impl ConversationManager {
         }
         
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_folder_only_when_saving() {
+        let dir = std::env::temp_dir().join(format!("conversaciones_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let manager = ConversationManager::with_dir(&dir);
+        assert!(!dir.exists(), "no debe crearse al iniciar");
+        manager.list_conversations().unwrap();
+        assert!(manager.load_conversation("x").is_err());
+        assert!(!dir.exists(), "listar o cargar no debe crearla");
+
+        let messages = vec![Message { role: "user".into(), content: "hola".into() }];
+        manager.save_conversation("modelo", &messages, None, 0, Some("prueba")).unwrap();
+        assert!(dir.join("prueba.json").exists());
+        assert_eq!(manager.load_conversation("prueba").unwrap().messages.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_the_summary_and_reads_old_files_without_it() {
+        let dir = std::env::temp_dir().join(format!("conversaciones_resumen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let manager = ConversationManager::with_dir(&dir);
+        let messages: Vec<Message> = (0..4).map(|i| Message { role: "user".into(), content: format!("m{}", i) }).collect();
+        manager.save_conversation("modelo", &messages, Some("- hablamos de X"), 2, Some("con_resumen")).unwrap();
+        let saved = manager.load_conversation("con_resumen").unwrap();
+        assert_eq!((saved.summary.as_deref(), saved.summarized), (Some("- hablamos de X"), 2));
+        // Formato anterior, sin los campos nuevos
+        fs::write(dir.join("antigua.json"), r#"{"model":"m","created_at":"a","last_updated":"b","messages":[],"message_count":0}"#).unwrap();
+        let old = manager.load_conversation("antigua").unwrap();
+        assert_eq!((old.summary, old.summarized), (None, 0));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

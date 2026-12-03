@@ -1,6 +1,6 @@
 [package]
-name = "ai-local-cli"
-version = "0.1.1"
+name = "ov-client"
+version = "0.9.3"
 edition = "2021"
 
 [dependencies]
@@ -17,3 +17,13 @@ pdf-extract = "0.7"
 regex = "1.11"
 scraper = "0.18"
 urlencoding = "2.1"
+toml = "0.8"
+base64 = "0.22"
+toml_edit = "0.22"
+roxmltree = "0.20"
+url = "2"
+tokio-tungstenite = "0.24"
+libc = "0.2"
+serde_yaml = "0.9"
+csv = "1"
+calamine = { version = "0.36", features = ["chrono"] }
